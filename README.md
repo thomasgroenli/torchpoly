@@ -1,0 +1,182 @@
+# torchpoly
+
+Tensor-product piecewise-polynomial operators for PyTorch: the forward
+`dual = A(x) primal` and the adjoint `primal = A(x)ᵀ dual`, registered as
+custom operators (`torch.ops.torchpoly.*`) with CPU and CUDA kernels. They
+are differentiable (each is the other's derivative), traceable by
+`torch.compile`, and capturable in CUDA graphs.
+
+```sh
+pip install --no-build-isolation -e .     # needs torch and a C++ compiler
+```
+
+The CUDA kernels are compiled at run time with NVRTC, which ships with
+torch's CUDA wheels; the build needs no CUDA compiler, only the CUDA
+runtime and NVRTC headers: a CUDA toolkit (`$CUDA_HOME`), or torch's NVIDIA
+pip wheels plus `nvidia-cuda-crt` (the runtime headers' `crt/` part), e.g.
+`pip install "nvidia-cuda-crt==13.2.*"` for torch built with CUDA 13.2.
+
+## Usage
+
+```python
+import torch, torchpoly
+
+# One basis per dimension: (period, order, degp1) polynomial coefficients.
+cubic = torchpoly.Basis(coefficients)                 # stride 1, identity table
+interval, frac = torchpoly.split(x.double())          # x in interval units, (n, ndim)
+frac = frac.float()
+
+dual = torchpoly.forward([cubic] * 3, interval, frac, primal)        # (n, channels)
+grid = torchpoly.adjoint([cubic] * 3, interval, frac, dual, primal.shape[:-1])
+
+# In place, accumulating (or overwriting with accumulate=False):
+torchpoly.forward_([cubic] * 3, interval, frac, primal, dual)        # dual   += A primal
+torchpoly.adjoint_([cubic] * 3, interval, frac, dual, grid)          # primal += Aᵀ dual
+```
+
+`primal` has shape `(*extents, channels)`, dimension 0 slowest. Every
+floating tensor of a call (coefficients, `frac`, primal, dual) shares one
+dtype, float32 or float64; `interval` is int32.
+
+## The operator
+
+Sample `s` has, per dimension `d`, an interval index `ix` and a fraction `f`
+across it. Dimension `d` has a basis of `order` slots, each a polynomial of
+degree `degp1 - 1` in `f`, and an addressing rule:
+
+| | |
+|---|---|
+| coefficient row | `r = ix mod period` |
+| factor of slot `j` | `w_j = Σ_k coefficients[r, j, k] · f^k` |
+| table row | `t = ix mod table_period` (no table: the identity, `table[t, j] = j`) |
+| cell of slot `j` | `(ix · stride + table[t, j]) mod extent` |
+
+Row `s` of `A` has, for every combination of slots (one per dimension), the
+product of the slots' factors at the combination's cell. All index
+arithmetic is exact (no int32 overflow), and `mod` is non-negative, so any
+int32 interval index works and wraps periodically into each period. A
+cubic B-spline on uniform knots, for example, is one coefficient row
+(`period 1`) of four cubic pieces with the identity table: slot `j` of
+interval `ix` weights cell `ix + j`.
+
+**Masking.** A sample with a NaN fraction in any dimension is masked: its row
+of `A` is zero and nothing is written for it. The functional `forward` gives
+it a zero row; the in-place `forward_` leaves its row as it was, whether it
+accumulates or overwrites; the adjoint scatters nothing from it. A fraction
+of ±inf is not a mask (the polynomials are evaluated there).
+
+**Accumulation.** `forward_` and `adjoint_` add into their output by default.
+`accumulate=False` overwrites: `forward_` writes every unmasked row,
+`adjoint_` clears the grid first.
+
+## Operators
+
+| Python | `torch.ops.torchpoly` | |
+|---|---|---|
+| `forward(bases, interval, frac, primal)` | `forward` | new dual; autograd in `primal` |
+| `adjoint(bases, interval, frac, dual, extents)` | `adjoint` | new primal; autograd in `dual` |
+| `forward_(..., primal, dual, accumulate=True)` | `forward_` | in place, not differentiable |
+| `adjoint_(..., dual, primal, accumulate=True)` | `adjoint_` | in place, not differentiable |
+| `split(x)` | | `interval + frac` coordinates to `(interval, frac)` |
+| `reference.forward / adjoint` | | float64 NumPy oracle, from the definition |
+
+`bases` is a list with one `torchpoly.Basis(coefficients, stride=1,
+table=None)`, or a bare coefficient tensor, per dimension. The schema-level
+ops take `(coefficients, tables, strides)` lists.
+
+Derivatives in the coefficients or in `frac` are not implemented: a call
+that would need one raises rather than returning a zero gradient. Detach
+them when they are constants.
+
+## Limits
+
+- 1 to 32 dimensions; at most 2³¹ − 1 combinations of slots per sample
+  (the product of the orders) and 2³¹ − 1 primal elements.
+- `|stride| < 2³¹`; table entries are int32.
+
+## CUDA kernels
+
+Each call runs a kernel specialized to its shape: the dimension count, each
+dimension's order, degree, table and stride, the columns of `interval`, the
+channels per pass and the launch configuration are compile-time constants,
+so the loops over dimensions, slots and channels unroll and the addressing
+folds. A specialization compiles once (about 0.3 to 1 s) and is kept in
+memory and on disk (`$XDG_CACHE_HOME/torchpoly`, default
+`~/.cache/torchpoly`; safe to delete).
+
+Per sample, the active dimensions' addressing is computed once; dimensions
+of order 1 fold into one factor; the combinations are an odometer whose outer
+dimensions keep stacked partial products, so a step re-evaluates only the
+dimensions whose slot changed, and dimension 0's factors are cached per
+sample. Channels are processed in passes of up to 16 held in registers. The
+forward writes back through a shared-memory tile from 16 channels.
+
+The adjoint scatters with atomics. Each warp first classifies its samples by
+cell: all in one cell or in two (one atomic per cell and channel, four
+channels per shuffle tree), runs of equal cells in consecutive lanes (one
+atomic per run, a segmented scan), or mixed (one atomic per sample). Two
+adjacent samples per thread pair up in the trees when cells hold more than
+64 samples on average.
+
+**Launch from the samples' order.** The adjoint measures, on the device, how
+the samples are ordered:
+
+- the change rate, the share of consecutive samples in different cells:
+  the grouped scatter is used while it is at most 0.79;
+- the working set, the primal cells that the samples in flight touch:
+  when it exceeds about the L2 cache, the grid is capped at the most blocks
+  per SM whose working set fits, and blocks take chunks of samples from a
+  queue so the samples in flight stay one contiguous window.
+
+The measurement synchronizes once per new set of samples (tensor and
+version) and is cached. Sorting the samples into cell order (for example by
+`interval` in row-major order) speeds the adjoint up by large factors; the
+forward gains on large grids.
+
+**CUDA graphs.** Run each call once before capturing it: the first call of a
+specialization compiles it, and the adjoint's first call on new samples
+measures them.
+
+`torchpoly.set_option(name, value)` overrides the launch defaults for
+experiments and tests: `channels`, `tile`, `adj_tile`, `block_forward`,
+`block_adjoint`, `dim0_cache`, `stage`, `vec`, `min_blocks`, `scatter`,
+`residency`, `cpu_adjoint` (see `csrc/options.h`).
+
+## CPU kernels
+
+Samples are split over torch's intra-op threads. The adjoint adds directly
+with one thread; with several, each thread accumulates into its own copy of
+the grid when that is cheap next to the scatter (the result is then
+deterministic for a given thread count), and otherwise adds atomically.
+
+## Numerics
+
+Values are accumulated in the input dtype. The CUDA adjoint's atomic
+additions, and the CPU adjoint's atomic path, add in a nondeterministic
+order: results differ between runs by rounding.
+
+## Development
+
+```sh
+python setup.py build_ext --inplace       # or the editable install above
+python -m unittest discover tests         # CPU, plus $TORCHPOLY_TEST_DEVICE (default cuda:0)
+python bench/bench.py --device cuda:0 --ndim 1 2 3 4 --channels 1 4 16
+python bench/bench.py --device cuda:0 --spc 1 16 --samples random
+```
+
+The first test run compiles a few hundred kernel specializations (a few
+minutes); later runs take seconds.
+
+```
+csrc/torchpoly.h       the problem record and per-dimension math (CPU and CUDA)
+csrc/prep.h            validation, dimension order, the problem record
+csrc/ops_impl.h        the four operators over a backend
+csrc/ops.cpp           schemas, CPU registration, options
+csrc/cpu.cpp           CPU kernels
+csrc/order.{h,cpp}     the adjoint's sample-order measurement
+csrc/cuda/kernels.cuh  CUDA kernels (compiled at run time)
+csrc/cuda/jit.{h,cpp}  NVRTC compilation and the kernel caches
+csrc/cuda/ops_cuda.cpp launch configuration, CUDA registration
+torchpoly/             Python API, autograd and fake kernels, reference oracle
+tests/  bench/
+```
