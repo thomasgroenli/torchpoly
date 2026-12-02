@@ -155,6 +155,37 @@ Values are accumulated in the input dtype. The CUDA adjoint's atomic
 additions, and the CPU adjoint's atomic path, add in a nondeterministic
 order: results differ between runs by rounding.
 
+## Example: physics-constrained data assimilation
+
+[examples/advection_diffusion.py](examples/advection_diffusion.py) reconstructs
+a 1D advection–diffusion field `u(x, t)` (periodic in `x`) from six noisy
+point sensors, one with an outage (NaN positions), as cubic B-splines in
+space and time. Data rows and PDE-residual rows (`u_t + a u_x − ν u_xx` at
+4 × 4 Gauss points per cell; the derivatives are the B-spline pieces
+differentiated) are solved by Jacobi-preconditioned CG whose products are
+`forward` / `adjoint` calls; the Jacobi diagonal comes from adjoints of the
+pieces multiplied pairwise. Four scenarios run as the channels of one
+solve. It compares against a data + smoothness fit, sweeps the prior
+weights, and estimates the advection speed from the data misfit.
+
+```sh
+python examples/advection_diffusion.py --device cuda:0 --out assimilation
+```
+
+[examples/burgers.py](examples/burgers.py) is the nonlinear version: viscous
+Burgers `u_t + u u_x = ν u_xx` with an exact (Cole–Hopf) truth whose fronts
+steepen, fitted by Gauss–Newton. The linearized residual
+`d_t − ν d_xx + u_x d + u d_x` is four operators scaled per row and channel
+by the current state, so the scenarios still run as channels; steps come
+from Jacobi-preconditioned CG and a per-scenario Armijo line search, with
+continuation in the physics weight. It compares against smoothness and
+against the linear model, and diagnoses the discretization's limit on the
+physics weight with the truth's own best fit.
+
+```sh
+python examples/burgers.py --device cuda:0 --out burgers
+```
+
 ## Development
 
 ```sh
