@@ -59,6 +59,12 @@ cubic B-spline on uniform knots, for example, is one coefficient row
 (`period 1`) of four cubic pieces with the identity table: slot `j` of
 interval `ix` weights cell `ix + j`.
 
+`period` and `stride` are independent: `period` (the coefficients' first
+dimension) is how often the polynomials repeat along the intervals, and
+`stride` is how many cells each interval moves forward. A quadratic Lagrange
+element (shared vertices plus a midpoint) has period 1, order 3 and stride
+2: interval `ix` weights cells `2ix`, `2ix + 1` and `2ix + 2`.
+
 **Masking.** A sample with a NaN fraction in any dimension is masked: its row
 of `A` is zero and nothing is written for it. The functional `forward` gives
 it a zero row; the in-place `forward_` leaves its row as it was, whether it
@@ -184,6 +190,23 @@ physics weight with the truth's own best fit.
 
 ```sh
 python examples/burgers.py --device cuda:0 --out burgers
+```
+
+## Example: lid-driven cavity
+
+[examples/cavity.py](examples/cavity.py) is the lid-driven cavity at Re =
+100, 400 and 1000 against Ghia, Ghia & Shin (1982): steady Navier–Stokes in
+velocity–vorticity–pressure form (first order), each field cubic B-splines
+on a grid graded towards the walls (a basis of period `n`: one coefficient
+row per interval), fitted by Gauss–Newton least squares with continuation
+in Re. The state is `(n + 3, n + 3, 4 fields × 3 Reynolds numbers)`, so each
+derivative at each set of points is one `forward` or `adjoint` call over all
+twelve channels. It compares the centreline velocities and the primary
+vortex with Ghia's tables, checks the linearization against autograd, and
+repeats the solve on coarser graded and uniform grids.
+
+```sh
+python examples/cavity.py --device cuda:0 --out cavity
 ```
 
 ## Development
