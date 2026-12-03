@@ -17,13 +17,12 @@
 //
 // Derivatives in the coefficients or the positions are not implemented: a
 // call that would need one raises rather than returning a zero derivative.
-// The in-place operators have no derivative: torch's not-implemented
-// fallback raises when an input carries a forward-mode tangent. (In reverse
-// mode they record nothing: they return nothing, so the tensor they write
-// gets no history.)
+// The in-place operators have no derivative: a call that would need one (an
+// input or the written tensor that requires grad, under grad mode, or that
+// carries a forward-mode tangent) raises. They bump the written tensor's
+// version counter, so autograd notices when they overwrite a tensor it saved.
 
 #include <ATen/core/dispatch/Dispatcher.h>
-#include <torch/csrc/autograd/autograd_not_implemented_fallback.h>
 #include <torch/csrc/autograd/function.h>
 #include <torch/csrc/autograd/functions/utils.h>
 #include <torch/library.h>
@@ -154,13 +153,72 @@ at::Tensor adjoint_autograd(at::TensorList coefficients, const OptTensorList& ta
   return out;
 }
 
+using InplaceSig = void(at::TensorList, const OptTensorList&, at::IntArrayRef, const at::Tensor&,
+                        const at::Tensor&, const at::Tensor&, const at::Tensor&, bool);
+
+// forward_ (kForward) or adjoint_: (..., operand, out, accumulate) writes out.
+template <bool kForward>
+const c10::TypedOperatorHandle<InplaceSig>& inplace_op() {
+  static const auto op =
+      c10::Dispatcher::singleton()
+          .findSchemaOrThrow(kForward ? "torchpoly::forward_" : "torchpoly::adjoint_", "")
+          .typed<InplaceSig>();
+  return op;
+}
+
+template <bool kForward>
+void inplace_autograd(c10::DispatchKeySet ks, at::TensorList coefficients,
+                      const OptTensorList& tables, at::IntArrayRef strides,
+                      const at::Tensor& interval, const at::Tensor& frac,
+                      const at::Tensor& operand, const at::Tensor& out, bool accumulate) {
+  const char* name = kForward ? "forward_" : "adjoint_";
+  const bool grad_mode = at::GradMode::is_enabled();
+  bool grad = false, tangent = false;
+  auto visit = [&](const at::Tensor& t) {
+    grad = grad || (grad_mode && t.requires_grad());
+    tangent = tangent || torch::autograd::isFwGradDefined(t);
+  };
+  for (const at::Tensor& c : coefficients) visit(c);
+  visit(frac);
+  visit(operand);
+  visit(out);
+  TORCH_CHECK(!grad, kName, ": ", name,
+              " is not differentiable, and an input or the tensor it writes requires grad; "
+              "use forward / adjoint for derivatives, or call it under torch.no_grad() or on "
+              "detached tensors");
+  TORCH_CHECK(!tangent, kName, ": ", name,
+              " is not differentiable, and an input or the tensor it writes carries a "
+              "forward-mode tangent; use forward / adjoint for derivatives");
+  at::AutoDispatchBelowAutograd guard;
+  inplace_op<kForward>().redispatch(ks & c10::after_autograd_keyset, coefficients, tables,
+                                    strides, interval, frac, operand, out, accumulate);
+}
+
+template <bool kForward>
+void inplace_view(c10::DispatchKeySet ks, at::TensorList coefficients,
+                  const OptTensorList& tables, at::IntArrayRef strides,
+                  const at::Tensor& interval, const at::Tensor& frac, const at::Tensor& operand,
+                  const at::Tensor& out, bool accumulate) {
+  {
+    at::AutoDispatchBelowADInplaceOrView guard;
+    inplace_op<kForward>().redispatch(ks & c10::after_ADInplaceOrView_keyset, coefficients,
+                                      tables, strides, interval, frac, operand, out, accumulate);
+  }
+  torch::autograd::impl::bump_version(out);
+}
+
 }  // namespace
 
 TORCH_LIBRARY_IMPL(torchpoly, Autograd, m) {
   m.impl("forward", &forward_autograd);
   m.impl("adjoint", &adjoint_autograd);
-  m.impl("forward_", torch::autograd::autogradNotImplementedFallback());
-  m.impl("adjoint_", torch::autograd::autogradNotImplementedFallback());
+  m.impl("forward_", &inplace_autograd<true>);
+  m.impl("adjoint_", &inplace_autograd<false>);
+}
+
+TORCH_LIBRARY_IMPL(torchpoly, ADInplaceOrView, m) {
+  m.impl("forward_", &inplace_view<true>);
+  m.impl("adjoint_", &inplace_view<false>);
 }
 
 }  // namespace torchpoly

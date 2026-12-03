@@ -421,8 +421,7 @@ class Autograd(unittest.TestCase):
 
     def test_unsupported_derivatives_raise(self):
         """On both operators, a gradient or a tangent with respect to frac
-        or the coefficients raises instead of being dropped, and so does a
-        tangent into either in-place operator."""
+        or the coefficients raises instead of being dropped."""
         problem = random_problem(self.rng, 2, 20, 2, dtype=torch.float64)
         bases, iv, fr, p, d, ext = problem
         c = bases[0].coefficients
@@ -444,11 +443,77 @@ class Autograd(unittest.TestCase):
                     call(bases, fwAD.make_dual(fr, torch.ones_like(fr)), x)
                 with self.assertRaises(RuntimeError, msg=name):
                     call(with_coefficients(fwAD.make_dual(c, torch.ones_like(c))), fr, x)
-        with fwAD.dual_level():
-            with self.assertRaises(RuntimeError):
-                torchpoly.forward_(bases, iv, fr, fwAD.make_dual(p, p), torch.zeros_like(d))
-            with self.assertRaises(RuntimeError):
-                torchpoly.adjoint_(bases, iv, fr, fwAD.make_dual(d, d), torch.zeros_like(p))
+
+    def test_inplace_not_differentiable(self):
+        """On both in-place operators: an input or the written tensor that
+        requires grad (under grad mode) or carries a tangent raises; under
+        no_grad they run; they bump the written tensor's version, so
+        overwriting a tensor autograd saved fails in backward."""
+        bases, iv, fr, p, d, ext = random_problem(self.rng, 2, 30, 2, dtype=torch.float64)
+        pairs = (('forward_', torchpoly.forward_, p, d, torchpoly.forward(bases, iv, fr, p)),
+                 ('adjoint_', torchpoly.adjoint_, d, p, torchpoly.adjoint(bases, iv, fr, d, ext)))
+        for name, op, x, y, want in pairs:
+            needs_grad = torch.ones((), dtype=y.dtype, requires_grad=True)
+            for operand, out in ((x.clone().requires_grad_(), torch.zeros_like(y)),
+                                 (x, torch.zeros_like(y) * needs_grad)):
+                with self.assertRaises(RuntimeError, msg=name):
+                    op(bases, iv, fr, operand, out)
+            with fwAD.dual_level():
+                with self.assertRaises(RuntimeError, msg=name):
+                    op(bases, iv, fr, fwAD.make_dual(x, x), torch.zeros_like(y))
+            out = torch.zeros_like(y)
+            with torch.no_grad():
+                op(bases, iv, fr, x.clone().requires_grad_(), out)
+            self.assertLess(rel_err(out, want.numpy()), 1e-12, name)
+            version = out._version
+            op(bases, iv, fr, x, out)
+            self.assertEqual(out._version, version + 1, name)
+            q = torch.randn_like(y).requires_grad_()
+            saved = torch.zeros_like(y)
+            loss = (q * saved).sum()            # saves `saved` for q's gradient
+            op(bases, iv, fr, x, saved)
+            with self.assertRaises(RuntimeError, msg=name):
+                loss.backward()
+
+    def test_vmap(self):
+        """On both operators: vmap over the operand (folded into the
+        channels), over frac or the coefficients (one call per element), and
+        jacrev, jacfwd and hessian against the explicit matrix."""
+        for dev in devices():
+            problem = random_problem(self.rng, 2, 40, 2, dtype=torch.float64, device=dev)
+            bases, iv, fr, p, d, ext = problem
+            eye = torch.eye(int(np.prod(ext)), dtype=torch.float64, device=dev)
+            A = torchpoly.forward(bases, iv, fr, eye.reshape(*ext, -1))
+            c = bases[0].coefficients
+            calls = {'forward': lambda b, f, x: torchpoly.forward(b, iv, f, x),
+                     'adjoint': lambda b, f, x: torchpoly.adjoint(b, iv, f, x, ext)}
+            for name, op, x, _, _ in self.pair(*problem):
+                M, call = (A if name == 'forward' else A.T), calls[name]
+
+                def check(got, want):
+                    self.assertLess(rel_err(got, want.double().cpu().numpy()), 1e-12, name)
+
+                xs = torch.randn(4, *x.shape, dtype=x.dtype, device=dev)
+                loop = torch.stack([op(v) for v in xs])
+                check(torch.vmap(op)(xs), loop)
+                check(torch.vmap(op, in_dims=-2, out_dims=1)(xs.movedim(0, -2)),
+                      loop.movedim(0, 1))
+                frs = torch.stack([fr, fr.flip(0)])
+                check(torch.vmap(lambda f: call(bases, f, x))(frs),
+                      torch.stack([call(bases, f, x) for f in frs]))
+                cs = torch.stack([c, 2 * c])
+
+                def with_c(ci):
+                    return [torchpoly.Basis(ci, bases[0].stride, bases[0].table), bases[1]]
+
+                check(torch.vmap(lambda ci, v: call(with_c(ci), fr, v))(cs, xs[:2]),
+                      torch.stack([call(with_c(ci), fr, v) for ci, v in zip(cs, xs[:2])]))
+                C = x.shape[-1]                  # channel 0's block of each Jacobian
+                rows, cols = M.shape[0] * C, x.numel()
+                check(torch.func.jacrev(op)(x).reshape(rows, cols)[::C, ::C], M)
+                check(torch.func.jacfwd(op)(x).reshape(rows, cols)[::C, ::C], M)
+                H = torch.func.hessian(lambda q: 0.5 * (op(q) ** 2).sum())(x)
+                check(H.reshape(cols, cols)[::C, ::C], M.T @ M)
 
     def test_opcheck(self):
         for dev in devices():

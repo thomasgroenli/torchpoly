@@ -137,3 +137,41 @@ def _adjoint_inplace_fake(coefficients, tables, strides, interval, frac, dual, p
 
 # Autograd is registered in C++ (csrc/autograd.cpp): reverse and forward mode
 # in primal and dual, the torch.func transforms included.
+
+
+# ---------------------------------------------------------------------------
+# vmap (and so jacrev, jacfwd, hessian). The channels are independent, so a
+# batched primal or dual folds into them: one call for the whole batch. A
+# batched interval, frac or coefficient runs one call per batch element.
+# ---------------------------------------------------------------------------
+
+def _any_batched(dims) -> bool:
+    if isinstance(dims, (list, tuple)):
+        return any(_any_batched(d) for d in dims)
+    return dims is not None
+
+
+def _select(arg, dim, i):
+    if dim is None:
+        return arg
+    if isinstance(arg, (list, tuple)):
+        return [_select(a, d, i) for a, d in zip(arg, dim)]
+    return arg.select(dim, i)
+
+
+def _vmap_rule(op):
+    # args: coefficients, tables, strides, interval, frac, operand[, extents]
+    def rule(info, in_dims, *args):
+        operand_dim = in_dims[5]
+        if not _any_batched(in_dims[:5]) and operand_dim is not None:
+            x = args[5].movedim(operand_dim, -2)               # (..., batch, channels)
+            y = op(*args[:5], x.flatten(-2), *args[6:])
+            return y.unflatten(-1, (info.batch_size, x.shape[-1])), y.dim() - 1
+        ys = [op(*(_select(a, d, i) for a, d in zip(args, in_dims)))
+              for i in range(info.batch_size)]
+        return torch.stack(ys), 0
+    return rule
+
+
+torch.library.register_vmap('torchpoly::forward', _vmap_rule(_ops.forward.default))
+torch.library.register_vmap('torchpoly::adjoint', _vmap_rule(_ops.adjoint.default))

@@ -93,14 +93,20 @@ ops take `(coefficients, tables, strides)` lists.
 
 Autograd covers `primal` and `dual` in both modes: `backward` and
 `torch.autograd.grad` (also double backward), `torch.autograd.forward_ad`,
-and the `torch.func` transforms `grad`, `vjp` and `jvp`, also
-forward-over-reverse (`jvp` of `grad`). `vmap`, and so `jacrev` and
-`jacfwd`, are not supported: they raise. Derivatives in the coefficients or
-in `frac` are not implemented: a call that would need one (a gradient, or a
-forward-mode tangent on them) raises rather than returning a zero
-derivative. Detach them when they are constants. The in-place operators are
-not differentiable: a forward-mode tangent into one raises, and in reverse
-mode they record nothing (the tensor they write gets no history).
+and the `torch.func` transforms `grad`, `vjp`, `jvp`, `vmap`, `jacrev`,
+`jacfwd` and `hessian`, nested. Under `vmap` a batched `primal` or `dual`
+folds into the channels, one call for the whole batch; a batched
+`interval`, `frac` or coefficient runs one call per batch element.
+Derivatives in the coefficients or in `frac` are not implemented: a call
+that would need one (a gradient, or a forward-mode tangent on them) raises
+rather than returning a zero derivative. Detach them when they are
+constants.
+
+The in-place operators are not differentiable: under grad mode, an input or
+the tensor they write that requires grad raises, and so does a forward-mode
+tangent (run them under `torch.no_grad()` or on detached tensors). They bump
+the written tensor's version counter, so autograd raises in backward when
+one overwrites a tensor it saved.
 
 ## Limits
 
