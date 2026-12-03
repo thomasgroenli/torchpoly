@@ -8,6 +8,7 @@ import unittest
 
 import numpy as np
 import torch
+import torch.autograd.forward_ad as fwAD
 
 import torchpoly
 from torchpoly import reference as ref
@@ -373,10 +374,41 @@ class Autograd(unittest.TestCase):
             d.requires_grad_(True)
             f = lambda p: torchpoly.forward(bases, iv, fr, p)       # noqa: E731
             a = lambda d: torchpoly.adjoint(bases, iv, fr, d, ext)  # noqa: E731
-            self.assertTrue(torch.autograd.gradcheck(f, (p,)))
-            self.assertTrue(torch.autograd.gradcheck(a, (d,)))
-            self.assertTrue(torch.autograd.gradgradcheck(f, (p,)))
-            self.assertTrue(torch.autograd.gradgradcheck(a, (d,)))
+            for fn, x in ((f, p), (a, d)):
+                self.assertTrue(torch.autograd.gradcheck(fn, (x,), check_forward_ad=True))
+                self.assertTrue(torch.autograd.gradgradcheck(fn, (x,), check_fwd_over_rev=True))
+
+    def pair(self, bases, iv, fr, p, d, ext):
+        """The two operators, each with its operand, an output-shaped tensor
+        and the other operator (its transpose)."""
+        f = lambda x: torchpoly.forward(bases, iv, fr, x)       # noqa: E731
+        a = lambda x: torchpoly.adjoint(bases, iv, fr, x, ext)  # noqa: E731
+        return (('forward', f, p, d, a), ('adjoint', a, d, p, f))
+
+    def test_modes(self):
+        """The same checks on both operators: forward mode applies the
+        operator itself (torch.autograd.forward_ad, also under no_grad, and
+        torch.func.jvp), reverse mode the other one (torch.autograd.grad,
+        torch.func.vjp and grad), and forward over reverse both."""
+        for dev in devices():
+            problem = random_problem(self.rng, 2, 60, 3, dtype=torch.float64, device=dev)
+            for name, op, x, y, transpose in self.pair(*problem):
+                t, w = torch.randn_like(x), torch.randn_like(y)
+
+                def check(got, want):
+                    self.assertIsNotNone(got, name)
+                    self.assertLess(rel_err(got, want.double().cpu().numpy()), 1e-12, name)
+
+                for grad_mode in (True, False):
+                    with torch.set_grad_enabled(grad_mode), fwAD.dual_level():
+                        check(fwAD.unpack_dual(op(fwAD.make_dual(x, t))).tangent, op(t))
+                check(torch.func.jvp(op, (x,), (t,))[1], op(t))
+                q = x.clone().requires_grad_()
+                check(torch.autograd.grad(op(q), q, w)[0], transpose(w))
+                check(torch.func.vjp(op, x)[1](w)[0], transpose(w))
+                check(torch.func.grad(lambda q: (op(q) * w).sum())(x), transpose(w))
+                gauss = lambda q: torch.func.grad(lambda q: 0.5 * (op(q) ** 2).sum())(q)  # noqa
+                check(torch.func.jvp(gauss, (x,), (t,))[1], transpose(op(t)))
 
     def test_dot_product(self):
         """<A p, d> = <p, A^T d> in float64."""
@@ -387,14 +419,36 @@ class Autograd(unittest.TestCase):
             rhs = (p * torchpoly.adjoint(bases, iv, fr, d, ext)).sum()
             self.assertLess(abs(float(lhs - rhs)), 1e-10 * abs(float(lhs)) + 1e-12)
 
-    def test_basis_gradients_raise(self):
-        bases, iv, fr, p, d, ext = random_problem(self.rng, 2, 20, 2, dtype=torch.float64)
-        p.requires_grad_(True)
-        with self.assertRaises(RuntimeError):
-            torchpoly.forward(bases, iv, fr.requires_grad_(True), p)
-        c = bases[0].coefficients.clone().requires_grad_(True)
-        with self.assertRaises(RuntimeError):
-            torchpoly.adjoint([c, bases[1]], iv, fr.detach(), d, ext)
+    def test_unsupported_derivatives_raise(self):
+        """On both operators, a gradient or a tangent with respect to frac
+        or the coefficients raises instead of being dropped, and so does a
+        tangent into either in-place operator."""
+        problem = random_problem(self.rng, 2, 20, 2, dtype=torch.float64)
+        bases, iv, fr, p, d, ext = problem
+        c = bases[0].coefficients
+
+        def with_coefficients(c):
+            return [torchpoly.Basis(c, bases[0].stride, bases[0].table), bases[1]]
+
+        calls = {'forward': lambda b, f, x: torchpoly.forward(b, iv, f, x),
+                 'adjoint': lambda b, f, x: torchpoly.adjoint(b, iv, f, x, ext)}
+        for name, _, x, _, _ in self.pair(*problem):
+            call = calls[name]
+            q = x.clone().requires_grad_()
+            with self.assertRaises(RuntimeError, msg=name):
+                call(bases, fr.clone().requires_grad_(), q)
+            with self.assertRaises(RuntimeError, msg=name):
+                call(with_coefficients(c.clone().requires_grad_()), fr, q)
+            with fwAD.dual_level():
+                with self.assertRaises(RuntimeError, msg=name):
+                    call(bases, fwAD.make_dual(fr, torch.ones_like(fr)), x)
+                with self.assertRaises(RuntimeError, msg=name):
+                    call(with_coefficients(fwAD.make_dual(c, torch.ones_like(c))), fr, x)
+        with fwAD.dual_level():
+            with self.assertRaises(RuntimeError):
+                torchpoly.forward_(bases, iv, fr, fwAD.make_dual(p, p), torch.zeros_like(d))
+            with self.assertRaises(RuntimeError):
+                torchpoly.adjoint_(bases, iv, fr, fwAD.make_dual(d, d), torch.zeros_like(p))
 
     def test_opcheck(self):
         for dev in devices():

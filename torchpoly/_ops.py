@@ -1,5 +1,6 @@
 """Python registrations for the torchpoly operators (fake kernels for
-torch.compile / meta tensors, autograd) and the public functions."""
+torch.compile / meta tensors) and the public functions; autograd is in
+csrc/autograd.cpp."""
 
 from __future__ import annotations
 
@@ -134,67 +135,5 @@ def _adjoint_inplace_fake(coefficients, tables, strides, interval, frac, dual, p
     return None
 
 
-# ---------------------------------------------------------------------------
-# Autograd: the forward's derivative in primal is the adjoint and vice versa.
-# Derivatives in the coefficients or the positions are not implemented; a
-# call that would need them raises instead of returning a zero gradient.
-# ---------------------------------------------------------------------------
-
-def _check_no_basis_grad(coefficients, tables, frac):
-    if frac.requires_grad or any(c.requires_grad for c in coefficients):
-        raise RuntimeError(
-            'torchpoly: gradients with respect to the coefficients or frac are not '
-            'implemented; detach them if they are constants')
-
-
-def _save(ctx, coefficients, tables, strides, interval, frac):
-    _check_no_basis_grad(coefficients, tables, frac)
-    ctx.ndim = len(coefficients)
-    ctx.has_table = [t is not None for t in tables]
-    ctx.strides = list(strides)
-    ctx.save_for_backward(interval, frac, *coefficients, *[t for t in tables if t is not None])
-
-
-def _restore(ctx):
-    interval, frac, *rest = ctx.saved_tensors
-    coefficients = rest[:ctx.ndim]
-    present = iter(rest[ctx.ndim:])
-    tables = [next(present) if h else None for h in ctx.has_table]
-    return coefficients, tables, ctx.strides, interval, frac
-
-
-def _no_grad_lists(ctx):
-    """The (absent) gradients of coefficients, tables and strides, shaped as
-    torch flattens the inputs: a list holding only tensors is a list, any
-    other list (with None, or of ints) a single entry."""
-    tables = [None] * ctx.ndim if all(ctx.has_table) else None
-    return [None] * ctx.ndim, tables, None
-
-
-def _forward_setup(ctx, inputs, output):
-    coefficients, tables, strides, interval, frac, primal = inputs
-    _save(ctx, coefficients, tables, strides, interval, frac)
-    ctx.extents = list(primal.shape[:-1])
-
-
-def _forward_backward(ctx, grad):
-    coefficients, tables, strides, interval, frac = _restore(ctx)
-    grad_primal = _ops.adjoint(coefficients, tables, strides, interval, frac, grad, ctx.extents)
-    return _no_grad_lists(ctx) + (None, None, grad_primal)
-
-
-def _adjoint_setup(ctx, inputs, output):
-    coefficients, tables, strides, interval, frac, dual, extents = inputs
-    _save(ctx, coefficients, tables, strides, interval, frac)
-
-
-def _adjoint_backward(ctx, grad):
-    coefficients, tables, strides, interval, frac = _restore(ctx)
-    grad_dual = _ops.forward(coefficients, tables, strides, interval, frac, grad)
-    return _no_grad_lists(ctx) + (None, None, grad_dual, None)
-
-
-torch.library.register_autograd('torchpoly::forward', _forward_backward,
-                                setup_context=_forward_setup)
-torch.library.register_autograd('torchpoly::adjoint', _adjoint_backward,
-                                setup_context=_adjoint_setup)
+# Autograd is registered in C++ (csrc/autograd.cpp): reverse and forward mode
+# in primal and dual, the torch.func transforms included.

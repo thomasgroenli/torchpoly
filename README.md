@@ -3,7 +3,8 @@
 Tensor-product piecewise-polynomial operators for PyTorch: the forward
 `dual = A(x) primal` and the adjoint `primal = A(x)ᵀ dual`, registered as
 custom operators (`torch.ops.torchpoly.*`) with CPU and CUDA kernels. They
-are differentiable (each is the other's derivative), traceable by
+are differentiable in reverse and forward mode (in reverse mode each is the
+other's derivative, in forward mode each is its own), traceable by
 `torch.compile`, and capturable in CUDA graphs.
 
 ```sh
@@ -90,9 +91,16 @@ of ±inf is not a mask (the polynomials are evaluated there).
 table=None)`, or a bare coefficient tensor, per dimension. The schema-level
 ops take `(coefficients, tables, strides)` lists.
 
-Derivatives in the coefficients or in `frac` are not implemented: a call
-that would need one raises rather than returning a zero gradient. Detach
-them when they are constants.
+Autograd covers `primal` and `dual` in both modes: `backward` and
+`torch.autograd.grad` (also double backward), `torch.autograd.forward_ad`,
+and the `torch.func` transforms `grad`, `vjp` and `jvp`, also
+forward-over-reverse (`jvp` of `grad`). `vmap`, and so `jacrev` and
+`jacfwd`, are not supported: they raise. Derivatives in the coefficients or
+in `frac` are not implemented: a call that would need one (a gradient, or a
+forward-mode tangent on them) raises rather than returning a zero
+derivative. Detach them when they are constants. The in-place operators are
+not differentiable: a forward-mode tangent into one raises, and in reverse
+mode they record nothing (the tensor they write gets no history).
 
 ## Limits
 
@@ -226,11 +234,12 @@ csrc/torchpoly.h       the problem record and per-dimension math (CPU and CUDA)
 csrc/prep.h            validation, dimension order, the problem record
 csrc/ops_impl.h        the four operators over a backend
 csrc/ops.cpp           schemas, CPU registration, options
+csrc/autograd.cpp      autograd kernels (reverse and forward mode)
 csrc/cpu.cpp           CPU kernels
 csrc/order.{h,cpp}     the adjoint's sample-order measurement
 csrc/cuda/kernels.cuh  CUDA kernels (compiled at run time)
 csrc/cuda/jit.{h,cpp}  NVRTC compilation and the kernel caches
 csrc/cuda/ops_cuda.cpp launch configuration, CUDA registration
-torchpoly/             Python API, autograd and fake kernels, reference oracle
+torchpoly/             Python API, fake kernels, reference oracle
 tests/  bench/
 ```

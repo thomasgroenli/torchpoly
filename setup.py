@@ -77,7 +77,7 @@ if not cpu_only and torch.version.cuda is not None and root is None:
              f'wheels, pip install nvidia-cuda-crt=={torch.version.cuda}.* adds the crt headers. '
              'TORCHPOLY_CPU_ONLY=1 builds the CPU kernels alone.')
 
-sources = ['csrc/ops.cpp', 'csrc/cpu.cpp', 'csrc/order.cpp']
+sources = ['csrc/ops.cpp', 'csrc/autograd.cpp', 'csrc/cpu.cpp', 'csrc/order.cpp']
 include_dirs = []
 library_dirs = []
 libraries = []
