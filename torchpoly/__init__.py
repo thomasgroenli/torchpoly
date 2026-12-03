@@ -2,10 +2,11 @@
 
     import torch, torchpoly
 
-    basis = torchpoly.Basis(coefficients)                  # (period, order, degp1)
-    interval, frac = torchpoly.split(x)                    # x in interval units, (n, ndim)
+    kv = torchpoly.KnotVector(knots)                       # positions, periodic
+    basis = torchpoly.Basis(coefficients, kv)              # (period, order, degp1)
+    interval, frac = torchpoly.encode([basis] * ndim, x)   # x: (n, ndim) positions
     dual = torchpoly.forward([basis] * ndim, interval, frac, primal)      # A(x) primal
-    grid = torchpoly.adjoint([basis] * ndim, interval, frac, dual, primal.shape[:-1])
+    grid = torchpoly.adjoint([basis] * ndim, interval, frac, dual)        # A(x)^T dual
 
 The operators are registered as ``torch.ops.torchpoly.{forward, adjoint,
 forward_, adjoint_}`` with CPU and CUDA kernels; the functional pair is
@@ -14,11 +15,12 @@ torch.compile.
 """
 
 from . import reference
-from ._ops import Basis, adjoint, adjoint_, forward, forward_, set_option, split
+from ._ops import Basis, adjoint, adjoint_, encode, forward, forward_, set_option
+from .knots import KnotVector
 
 MAX_DIMS = 32
 
 __version__ = '0.1.0'
 
-__all__ = ['Basis', 'MAX_DIMS', 'adjoint', 'adjoint_', 'forward', 'forward_', 'reference',
-           'set_option', 'split']
+__all__ = ['Basis', 'KnotVector', 'MAX_DIMS', 'adjoint', 'adjoint_', 'encode', 'forward',
+           'forward_', 'reference', 'set_option']

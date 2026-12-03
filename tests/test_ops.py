@@ -3,6 +3,7 @@ CPU and, when available, one CUDA device ($TORCHPOLY_TEST_DEVICE)."""
 
 from __future__ import annotations
 
+import dataclasses
 import itertools
 import unittest
 
@@ -25,8 +26,8 @@ class Oracle:
         self.args = (bases, interval, frac, primal, dual, ext)
         self.fwd = ref.forward(bases, interval, frac, primal)
         self.fwd_abs = ref.forward(bases, interval, frac, primal, absolute=True)
-        self.adj = ref.adjoint(bases, interval, frac, dual, ext)
-        self.adj_abs = ref.adjoint(bases, interval, frac, dual, ext, absolute=True)
+        self.adj = ref.adjoint(bases, interval, frac, dual)
+        self.adj_abs = ref.adjoint(bases, interval, frac, dual, absolute=True)
 
     def check(self, tc, msg=''):
         """Forward and adjoint, each element within tol of the sum of its
@@ -36,7 +37,7 @@ class Oracle:
         got = torchpoly.forward(bases, interval, frac, primal)
         tc.assertEqual(tuple(got.shape), self.fwd.shape)
         tc.assertLess(err(got, self.fwd, self.fwd_abs), t, f'forward {msg}')
-        got = torchpoly.adjoint(bases, interval, frac, dual, ext)
+        got = torchpoly.adjoint(bases, interval, frac, dual)
         tc.assertEqual(tuple(got.shape), self.adj.shape)
         tc.assertLess(err(got, self.adj, self.adj_abs), t, f'adjoint {msg}')
 
@@ -46,9 +47,10 @@ def check(tc, bases, interval, frac, primal, dual, ext, msg=''):
 
 
 def tent(device, dtype=torch.float32):
-    """Linear B-spline pieces: slot 0 is 1 - f on cell ix, slot 1 is f on ix + 1."""
+    """Linear B-spline pieces on the periodic knots 0 .. 4: slot 0 is 1 - f
+    on cell ix, slot 1 is f on ix + 1 (mod 4)."""
     c = torch.tensor([[[1.0, -1.0], [0.0, 1.0]]], dtype=dtype, device=device)
-    return torchpoly.Basis(c)
+    return torchpoly.Basis(c, np.arange(5.0))
 
 
 class Golden(unittest.TestCase):
@@ -56,7 +58,8 @@ class Golden(unittest.TestCase):
     def test_tent(self):
         for dev in devices():
             b = tent(dev)
-            iv, fr = torchpoly.split(torch.tensor([[0.5], [np.nan], [2.5], [3.5]], device=dev))
+            x = torch.tensor([[0.5], [np.nan], [2.5], [3.5]], dtype=torch.float64, device=dev)
+            iv, fr = torchpoly.encode([b], x)
             fr = fr.float()
             p = torch.tensor([[10.0], [20.0], [30.0], [40.0]], device=dev)
             # Functional: the masked row is zero.
@@ -69,7 +72,7 @@ class Golden(unittest.TestCase):
                 torchpoly.forward_([b], iv, fr, p, d, accumulate=accumulate)
                 self.assertEqual(d[:, 0].tolist(), want, dev)
             # Adjoint of ones: each sample spreads 1 - f and f.
-            g = torchpoly.adjoint([b], iv, fr, torch.ones(4, 1, device=dev), [4])
+            g = torchpoly.adjoint([b], iv, fr, torch.ones(4, 1, device=dev))
             self.assertEqual(g[:, 0].tolist(), [1.0, 0.5, 0.5, 1.0])
 
     def test_stride_and_table(self):
@@ -78,7 +81,7 @@ class Golden(unittest.TestCase):
         for dev in devices():
             c = torch.tensor([[[1.0], [10.0]]], device=dev)        # constant pieces 1 and 10
             table = torch.tensor([[-1, 0]], dtype=torch.int32, device=dev)
-            b = torchpoly.Basis(c, 2, table)
+            b = torchpoly.Basis(c, np.arange(6.0), 2, table, extent=5)
             iv = torch.tensor([[0], [1], [3]], dtype=torch.int32, device=dev)
             fr = torch.zeros(3, 1, device=dev)
             p = torch.arange(1.0, 6.0, device=dev)[:, None]          # extent 5: 1 2 3 4 5
@@ -161,11 +164,11 @@ class Randomized(unittest.TestCase):
                     args = random_problem(self.rng, ndim, n, channels, dtype=dtype, device=dev,
                                           sort=True, span=span, tables=False, strides=False,
                                           extents=[7] * ndim, mask=0.02)
-                    want = ref.adjoint(*args[:3], args[4], args[5])
-                    scale = ref.adjoint(*args[:3], args[4], args[5], absolute=True)
+                    want = ref.adjoint(*args[:3], args[4])
+                    scale = ref.adjoint(*args[:3], args[4], absolute=True)
                     for scatter, adj_tile in ((0, 1), (0, 2), (1, 1), (1, 2)):
                         with options(scatter=scatter, adj_tile=adj_tile):
-                            got = torchpoly.adjoint(*args[:3], args[4], args[5])
+                            got = torchpoly.adjoint(*args[:3], args[4])
                             self.assertLess(err(got, want, scale), tol(dtype),
                                             f'{dtype} ndim {ndim} span {span} ch {channels} '
                                             f'scatter {scatter} adj_tile {adj_tile}')
@@ -187,8 +190,8 @@ class Randomized(unittest.TestCase):
             self.assertLess(err(out, np.where(keep, fwd, d0), np.where(keep, fwd_abs, 1.0)),
                             tol(dtype))
             self.assertTrue(torch.equal(out[masked], d[masked]))     # masked rows untouched
-            adj = ref.adjoint(bases, iv, fr, d, ext)
-            adj_abs = ref.adjoint(bases, iv, fr, d, ext, absolute=True)
+            adj = ref.adjoint(bases, iv, fr, d)
+            adj_abs = ref.adjoint(bases, iv, fr, d, absolute=True)
             p0 = p.double().cpu().numpy()
             out = p.clone()
             torchpoly.adjoint_(bases, iv, fr, d, out)
@@ -209,7 +212,7 @@ class Randomized(unittest.TestCase):
             out = torch.zeros(4, 300, device=dev).t()                  # non-contiguous output
             torchpoly.forward_(bases, iv, fr, p, out)
             self.assertLess(rel_err(out, want), 2e-5)
-            want = ref.adjoint(bases, iv, fr, d, ext)
+            want = ref.adjoint(bases, iv, fr, d)
             out = torch.zeros(4, ext[1], ext[0], device=dev).permute(2, 1, 0)
             torchpoly.adjoint_(bases, iv, fr, d[:, :4], out)
             self.assertLess(rel_err(out, want[..., :4]), 2e-5)
@@ -221,23 +224,25 @@ class Randomized(unittest.TestCase):
             rng = self.rng
             c = torch.tensor(rng.standard_normal((3, 3, 2)), device=dev, dtype=torch.float64)
             table = torch.tensor([[0, 1, -7], [2, -3, 5]], dtype=torch.int32, device=dev)
-            bases = [torchpoly.Basis(c, 3, table), torchpoly.Basis(c, -2147483647)]
+            # n: a multiple of the periods 3 and 2 with the extent dividing n * stride.
+            bases = [torchpoly.Basis(c, np.arange(67.0), 3, table, extent=11),
+                     torchpoly.Basis(c, np.arange(40.0), -2147483647, extent=13)]
             ix = rng.integers(-2 ** 31, 2 ** 31, (400, 2)).astype(np.int32)
             iv = torch.tensor(ix, device=dev)
             fr = torch.tensor(rng.random((400, 2)), device=dev)
             p = torch.tensor(rng.standard_normal((11, 13, 2)), device=dev)
             d = torch.tensor(rng.standard_normal((400, 2)), device=dev)
-            check(self, bases, iv, fr, p, d, [11, 13], msg=dev)
+            check(self, bases, iv, fr, p, d, None, msg=dev)
 
     def test_empty(self):
         for dev in devices():
             bases, iv, fr, p, d, ext = random_problem(self.rng, 2, 0, 3, device=dev)
             self.assertEqual(tuple(torchpoly.forward(bases, iv, fr, p).shape), (0, 3))
-            self.assertTrue(torch.equal(torchpoly.adjoint(bases, iv, fr, d, ext),
+            self.assertTrue(torch.equal(torchpoly.adjoint(bases, iv, fr, d),
                                         torch.zeros(*ext, 3, device=dev)))
             bases, iv, fr, p, d, ext = random_problem(self.rng, 2, 10, 0, device=dev)
             self.assertEqual(tuple(torchpoly.forward(bases, iv, fr, p).shape), (10, 0))
-            self.assertEqual(tuple(torchpoly.adjoint(bases, iv, fr, d, ext).shape), (*ext, 0))
+            self.assertEqual(tuple(torchpoly.adjoint(bases, iv, fr, d).shape), (*ext, 0))
 
     def test_cpu_adjoint_modes(self):
         """The CPU adjoint's three ways (one thread, per-thread grids,
@@ -247,11 +252,11 @@ class Randomized(unittest.TestCase):
         try:
             for dtype in DTYPES:
                 args = random_problem(self.rng, 3, 3000, 5, dtype=dtype, sort=True, span=5.0)
-                want = ref.adjoint(*args[:3], args[4], args[5])
-                scale = ref.adjoint(*args[:3], args[4], args[5], absolute=True)
+                want = ref.adjoint(*args[:3], args[4])
+                scale = ref.adjoint(*args[:3], args[4], absolute=True)
                 for mode in (1, 2, 3):
                     with options(cpu_adjoint=mode):
-                        got = torchpoly.adjoint(*args[:3], args[4], args[5])
+                        got = torchpoly.adjoint(*args[:3], args[4])
                         self.assertLess(err(got, want, scale), tol(dtype), f'{dtype} mode {mode}')
         finally:
             torch.set_num_threads(threads)
@@ -304,7 +309,7 @@ class OrderStats(unittest.TestCase):
                 windows, starts = [5, 40, 200, 650], 3
                 coefs = [b.coefficients for b in bases]
                 got = torch.ops.torchpoly._order_stats(
-                    coefs, [b.table for b in bases], [b.stride for b in bases], iv, fr, ext,
+                    coefs, [b.table for b in bases], [b.stride for b in bases], ext, iv, fr,
                     windows, starts)
                 pairs, changes, ws = self.host(bases, iv, fr, ext, windows, starts)
                 self.assertEqual(got[:2], [pairs, changes], f'{dev} ndim {ndim}')
@@ -330,27 +335,75 @@ class Validation(unittest.TestCase):
         self.expect(F, bases, iv, fr[:5], p)                           # frac rows
         self.expect(F, bases, iv, fr, p[0])                            # primal ndim
         self.expect(F, bases, iv, fr, p.half())                        # half
-        self.expect(A, bases, iv, fr, d, [ext[0]])                     # extents count
-        self.expect(A, bases, iv, fr, d, [ext[0], 0])                  # zero extent
-        self.expect(A, bases, iv, fr, d[:4], ext)                      # dual rows
-        bad = [torchpoly.Basis(b.coefficients, b.stride,
-                               torch.zeros(1, b.coefficients.shape[1] + 1, dtype=torch.int32))
-               for b in bases]
-        self.expect(F, bad, iv, fr, p)                                 # table width
-        self.expect(F, [torchpoly.Basis(bases[0].coefficients, 2 ** 31), bases[1]], iv, fr, p)
-        self.expect(F, [torch.zeros(1, 0, 2), bases[1]], iv, fr, p)    # order 0
-        # More than 2^31 - 1 combinations per sample.
-        many = [torch.ones(1, 2, 1)] * 31 + [torch.ones(1, 3, 1)]
+        self.expect(A, bases, iv, fr, d[:4])                           # dual rows
+        self.expect(F, [b.coefficients for b in bases], iv, fr, p)     # bare tensors
+        # The raw operators check the extents they are given.
+        raw = torch.ops.torchpoly.adjoint
+        c, t = [b.coefficients for b in bases], [b.table for b in bases]
+        st = [b.stride for b in bases]
+        self.expect(raw, c, t, st, [ext[0]], iv, fr, d)                # count
+        self.expect(raw, c, t, st, [ext[0], 0], iv, fr, d)             # zero
+        # More than 2^31 - 1 combinations per sample, and more than 32 dims.
+        unit = [0.0, 1.0]
+        many = [torchpoly.Basis(torch.ones(1, 2, 1), unit)] * 31 + [
+            torchpoly.Basis(torch.ones(1, 3, 1), unit)]
         self.expect(F, many, torch.zeros(1, 32, dtype=torch.int32), torch.zeros(1, 32),
                     torch.zeros(*([1] * 32), 1))
-        self.expect(F, [torch.ones(1, 1, 1)] * 33, torch.zeros(1, 33, dtype=torch.int32),
-                    torch.zeros(1, 33), torch.zeros(*([1] * 33), 1))
+        self.expect(F, [torchpoly.Basis(torch.ones(1, 1, 1), unit)] * 33,
+                    torch.zeros(1, 33, dtype=torch.int32), torch.zeros(1, 33),
+                    torch.zeros(*([1] * 33), 1))
         # In place: overlapping output, wrong shapes.
         self.expect(torchpoly.forward_, bases, iv, fr, p, d[:, :2])
         self.expect(torchpoly.adjoint_, bases, iv, fr, d, torch.zeros(*ext, 1).expand(*ext, 3))
         pv = p.reshape(-1)
         self.expect(torchpoly.forward_, bases, iv, fr, p, pv[:30].view(10, 3))  # overlaps primal
         self.expect(torchpoly.forward_, bases, iv, fr, p, torch.zeros(1, 3).expand(10, 3))
+
+    def test_primal_against_extents(self):
+        """A primal of another shape than the bases' extents is refused by
+        the forward and both in-place operators; the adjoint's has them."""
+        bases, iv, fr, p, d, ext = self.args
+        self.assertEqual(tuple(torchpoly.adjoint(bases, iv, fr, d).shape), (*ext, 3))
+        for shape in ((ext[1], ext[0], 3), (ext[0] + 1, ext[1], 3), (*ext, 1, 3)):
+            q = torch.zeros(shape)
+            with self.assertRaisesRegex(RuntimeError, 'extents', msg=shape):
+                torchpoly.forward(bases, iv, fr, q)
+            with self.assertRaisesRegex(RuntimeError, 'extents', msg=shape):
+                torchpoly.forward_(bases, iv, fr, q, torch.zeros(10, 3))
+            with self.assertRaisesRegex(RuntimeError, 'extents', msg=shape):
+                torchpoly.adjoint_(bases, iv, fr, d, q)
+
+    def test_basis(self):
+        """Basis's checks (gsvk's Space1D invariants), and the default extent."""
+        c = torch.ones(2, 3, 2)                                        # period 2, order 3
+        kv = torchpoly.KnotVector(np.arange(7.0))                      # n = 6
+        B = torchpoly.Basis
+        self.assertEqual(B(c, kv).extent, 6)
+        self.assertEqual(B(c, kv, stride=3).extent, 18)                # n * |stride|
+        self.assertEqual(B(c, kv, stride=-2).extent, 12)
+        self.assertEqual(B(c, kv, extent=3).extent, 3)                 # 6 * 1 % 3 == 0
+        self.assertEqual(B(c, kv, stride=0, extent=5).extent, 5)
+        self.assertEqual(B(c, list(range(7))).knots, kv)               # knots as a sequence
+        b = B(c, kv, table=torch.zeros(3, 3, dtype=torch.int32))
+        self.assertEqual((b.n, b.period, b.order, b.degp1, b.table_period), (6, 2, 3, 2, 3))
+        for kw, msg in ((dict(extent=4), 'alias'),                     # 6 % 4
+                        (dict(extent=0), 'at least 1'),
+                        (dict(stride=0), 'explicit extent'),
+                        (dict(stride=2 ** 31), 'int32'),
+                        (dict(stride=2 ** 30), 'int32'),               # n * |stride|
+                        (dict(table=torch.zeros(4, 3, dtype=torch.int32)), 'table_period 4'),
+                        (dict(table=torch.zeros(1, 2, dtype=torch.int32)), 'order=3')):
+            with self.subTest(**{k: str(v) for k, v in kw.items()}):
+                with self.assertRaisesRegex(ValueError, msg):
+                    B(c, kv, **kw)
+        with self.assertRaisesRegex(ValueError, '^Basis: period 4'):
+            B(torch.ones(4, 3, 2), kv)
+        with self.assertRaisesRegex(ValueError, 'every size'):
+            B(torch.zeros(1, 0, 2), kv)
+        with self.assertRaisesRegex(ValueError, 'ordered'):
+            B(c, [0.0, 2.0, 1.0])
+        with self.assertRaises(TypeError):
+            B(c, kv, stride=True)
 
     def test_devices(self):
         cuda = [d for d in devices() if d != 'cpu']
@@ -373,7 +426,7 @@ class Autograd(unittest.TestCase):
             p.requires_grad_(True)
             d.requires_grad_(True)
             f = lambda p: torchpoly.forward(bases, iv, fr, p)       # noqa: E731
-            a = lambda d: torchpoly.adjoint(bases, iv, fr, d, ext)  # noqa: E731
+            a = lambda d: torchpoly.adjoint(bases, iv, fr, d)       # noqa: E731
             for fn, x in ((f, p), (a, d)):
                 self.assertTrue(torch.autograd.gradcheck(fn, (x,), check_forward_ad=True))
                 self.assertTrue(torch.autograd.gradgradcheck(fn, (x,), check_fwd_over_rev=True))
@@ -382,7 +435,7 @@ class Autograd(unittest.TestCase):
         """The two operators, each with its operand, an output-shaped tensor
         and the other operator (its transpose)."""
         f = lambda x: torchpoly.forward(bases, iv, fr, x)       # noqa: E731
-        a = lambda x: torchpoly.adjoint(bases, iv, fr, x, ext)  # noqa: E731
+        a = lambda x: torchpoly.adjoint(bases, iv, fr, x)       # noqa: E731
         return (('forward', f, p, d, a), ('adjoint', a, d, p, f))
 
     def test_modes(self):
@@ -416,7 +469,7 @@ class Autograd(unittest.TestCase):
             bases, iv, fr, p, d, ext = random_problem(self.rng, 3, 2000, 4, dtype=torch.float64,
                                                       device=dev)
             lhs = (torchpoly.forward(bases, iv, fr, p) * d).sum()
-            rhs = (p * torchpoly.adjoint(bases, iv, fr, d, ext)).sum()
+            rhs = (p * torchpoly.adjoint(bases, iv, fr, d)).sum()
             self.assertLess(abs(float(lhs - rhs)), 1e-10 * abs(float(lhs)) + 1e-12)
 
     def test_unsupported_derivatives_raise(self):
@@ -427,10 +480,10 @@ class Autograd(unittest.TestCase):
         c = bases[0].coefficients
 
         def with_coefficients(c):
-            return [torchpoly.Basis(c, bases[0].stride, bases[0].table), bases[1]]
+            return [dataclasses.replace(bases[0], coefficients=c), bases[1]]
 
         calls = {'forward': lambda b, f, x: torchpoly.forward(b, iv, f, x),
-                 'adjoint': lambda b, f, x: torchpoly.adjoint(b, iv, f, x, ext)}
+                 'adjoint': lambda b, f, x: torchpoly.adjoint(b, iv, f, x)}
         for name, _, x, _, _ in self.pair(*problem):
             call = calls[name]
             q = x.clone().requires_grad_()
@@ -451,7 +504,7 @@ class Autograd(unittest.TestCase):
         overwriting a tensor autograd saved fails in backward."""
         bases, iv, fr, p, d, ext = random_problem(self.rng, 2, 30, 2, dtype=torch.float64)
         pairs = (('forward_', torchpoly.forward_, p, d, torchpoly.forward(bases, iv, fr, p)),
-                 ('adjoint_', torchpoly.adjoint_, d, p, torchpoly.adjoint(bases, iv, fr, d, ext)))
+                 ('adjoint_', torchpoly.adjoint_, d, p, torchpoly.adjoint(bases, iv, fr, d)))
         for name, op, x, y, want in pairs:
             needs_grad = torch.ones((), dtype=y.dtype, requires_grad=True)
             for operand, out in ((x.clone().requires_grad_(), torch.zeros_like(y)),
@@ -486,7 +539,7 @@ class Autograd(unittest.TestCase):
             A = torchpoly.forward(bases, iv, fr, eye.reshape(*ext, -1))
             c = bases[0].coefficients
             calls = {'forward': lambda b, f, x: torchpoly.forward(b, iv, f, x),
-                     'adjoint': lambda b, f, x: torchpoly.adjoint(b, iv, f, x, ext)}
+                     'adjoint': lambda b, f, x: torchpoly.adjoint(b, iv, f, x)}
             for name, op, x, _, _ in self.pair(*problem):
                 M, call = (A if name == 'forward' else A.T), calls[name]
 
@@ -504,7 +557,7 @@ class Autograd(unittest.TestCase):
                 cs = torch.stack([c, 2 * c])
 
                 def with_c(ci):
-                    return [torchpoly.Basis(ci, bases[0].stride, bases[0].table), bases[1]]
+                    return [dataclasses.replace(bases[0], coefficients=ci), bases[1]]
 
                 check(torch.vmap(lambda ci, v: call(with_c(ci), fr, v))(cs, xs[:2]),
                       torch.stack([call(with_c(ci), fr, v) for ci, v in zip(cs, xs[:2])]))
@@ -522,17 +575,14 @@ class Autograd(unittest.TestCase):
             coefs = [b.coefficients for b in bases]
             tables = [b.table for b in bases]
             strides = [b.stride for b in bases]
+            fixed = (coefs, tables, strides, ext, iv, fr)
             ops = torch.ops.torchpoly
-            torch.library.opcheck(ops.forward.default,
-                                  (coefs, tables, strides, iv, fr, p.requires_grad_(True)))
-            torch.library.opcheck(ops.adjoint.default,
-                                  (coefs, tables, strides, iv, fr, d.requires_grad_(True), ext))
+            torch.library.opcheck(ops.forward.default, (*fixed, p.requires_grad_(True)))
+            torch.library.opcheck(ops.adjoint.default, (*fixed, d.requires_grad_(True)))
             torch.library.opcheck(ops.forward_.default,
-                                  (coefs, tables, strides, iv, fr, p.detach(), d.detach().clone(),
-                                   True))
+                                  (*fixed, p.detach(), d.detach().clone(), True))
             torch.library.opcheck(ops.adjoint_.default,
-                                  (coefs, tables, strides, iv, fr, d.detach(),
-                                   p.detach().clone(), False))
+                                  (*fixed, d.detach(), p.detach().clone(), False))
 
     def test_cuda_graph_and_streams(self):
         """After a warm-up call (kernels compiled, sample order measured),
@@ -549,7 +599,7 @@ class Autograd(unittest.TestCase):
                     bases, iv, fr, p, d, ext = random_problem(self.rng, 3, 3000, 5, device=dev,
                                                               sort=True, span=4.0, mask=0)
                     want_f = torchpoly.forward(bases, iv, fr, p)
-                    want_a = torchpoly.adjoint(bases, iv, fr, d, ext)
+                    want_a = torchpoly.adjoint(bases, iv, fr, d)
                     out_f, out_a = torch.empty_like(want_f), torch.empty_like(want_a)
                     side = torch.cuda.Stream()
                     side.wait_stream(torch.cuda.current_stream())
@@ -579,7 +629,7 @@ class Autograd(unittest.TestCase):
 
             def normal(p):
                 r = torchpoly.forward(bases, iv, fr, p) - d
-                return torchpoly.adjoint(bases, iv, fr, r, ext)
+                return torchpoly.adjoint(bases, iv, fr, r)
 
             torch._dynamo.reset()
             got = torch.compile(normal, fullgraph=True)(p)

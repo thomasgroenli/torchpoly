@@ -93,19 +93,30 @@ class Grid:
     the end cells are (1 - a) / (1 + a) as wide as the middle ones). Knots
     continue past the ends mirrored; n + 3 coefficients. Each interval has
     its own pieces: slot j of interval i is the B-spline of coefficient
-    i + j, a cubic in the fraction across the interval."""
+    i + j, a cubic in the fraction across the interval.
+
+    The knot vector (kv) is the edges and 3 mirrored cells past x = 1: n + 3
+    intervals and coefficients. x in [0, 1) never reaches its seam; x = 1 is
+    the start of cell n, where the B-splines and their first derivatives
+    equal their limits from below (slot 3, whose coefficient wraps to 0, is
+    0 there)."""
 
     def __init__(self, n, a, dev, dtype):
         xi = np.linspace(0, 1, n + 1)
         x = xi - a / (2 * math.pi) * np.sin(2 * math.pi * xi)
         x[0], x[-1] = 0.0, 1.0
         self.n, self.edges, self.widths = n, x, np.diff(x)
-        knots = np.concatenate([-x[3:0:-1], x, 2 - x[-2:-5:-1]])
+        # Mirrored past the ends: 3 knots before 0, 6 past 1 (the pieces of
+        # the 3 cells past 1 need 3 more).
+        knots = np.concatenate([-x[3:0:-1], x, 2 - x[-2:-8:-1]])
+        self.kv = torchpoly.KnotVector(knots[3:n + 7])
+        cells = np.diff(knots[3:n + 7])                         # the n + 3 intervals
         # The four B-splines nonzero on each interval at four fractions (de
         # Boor's recursion), then interpolated as cubics in the fraction.
         f = np.array([0.0, 1 / 3, 2 / 3, 1.0])
-        span = np.arange(n)[:, None] + 3
-        xs = x[:-1, None] + f[None, :] * self.widths[:, None]
+        span = np.arange(n + 3)[:, None] + 3
+        xs = knots[3:n + 6, None] + f[None, :] * cells[:, None]
+        self.cells = cells
         N = [np.ones_like(xs)] + [np.zeros_like(xs)] * 3
         left, right = [None] * 4, [None] * 4
         for j in range(1, 4):
@@ -119,17 +130,10 @@ class Grid:
         values = np.stack(N, 1)                                   # (interval, slot, fraction)
         vander = np.vander(f, 4, increasing=True)
         self.pieces = np.linalg.solve(vander[None, None], values[..., None])[..., 0]
-        self.t_edges = torch.tensor(x, dtype=dtype, device=dev)
-        self.t_widths = torch.tensor(self.widths, dtype=dtype, device=dev)
 
     def derivative(self):
         """The pieces' derivative in x: per interval, d/df over its width."""
-        return self.pieces[..., 1:] * np.arange(1, 4) / self.widths[:, None, None]
-
-    def encode(self, x):
-        """(interval, fraction) of points x in [0, 1]."""
-        i = (torch.searchsorted(self.t_edges, x.contiguous(), right=True) - 1).clamp(0, self.n - 1)
-        return i.to(torch.int32), (x - self.t_edges[i]) / self.t_widths[i]
+        return self.pieces[..., 1:] * np.arange(1, 4) / self.cells[:, None, None]
 
 
 def multiply(a, b):
@@ -141,16 +145,17 @@ def multiply(a, b):
 
 
 class Term:
-    """One tensor-product operator: pieces (rows, slots, powers) in x and y."""
+    """One tensor-product operator: pieces (rows, slots, powers) in x and y,
+    on the knot vector kv in both."""
 
-    def __init__(self, px, py, dev, dtype):
-        self.px, self.py, self.dev, self.dtype = px, py, dev, dtype
-        self.bases = [torch.tensor(px, dtype=dtype, device=dev),
-                      torch.tensor(py, dtype=dtype, device=dev)]
+    def __init__(self, px, py, kv, dev, dtype):
+        self.px, self.py, self.kv, self.dev, self.dtype = px, py, kv, dev, dtype
+        self.bases = [torchpoly.Basis(torch.tensor(px, dtype=dtype, device=dev), kv),
+                      torchpoly.Basis(torch.tensor(py, dtype=dtype, device=dev), kv)]
 
     def times(self, other):
-        return Term(multiply(self.px, other.px), multiply(self.py, other.py), self.dev,
-                    self.dtype)
+        return Term(multiply(self.px, other.px), multiply(self.py, other.py), self.kv,
+                    self.dev, self.dtype)
 
 
 class System:
@@ -219,8 +224,8 @@ class Cavity:
         self.momentum, self.mass = momentum, mass
         g = self.grid = Grid(n, grading, dev, dtype)
         B, B1 = g.pieces, g.derivative()
-        self.terms = dict(val=Term(B, B, dev, dtype), dx=Term(B1, B, dev, dtype),
-                          dy=Term(B, B1, dev, dtype))
+        self.terms = dict(val=Term(B, B, g.kv, dev, dtype), dx=Term(B1, B, g.kv, dev, dtype),
+                          dy=Term(B, B1, g.kv, dev, dtype))
         self.shape = (n + 3, n + 3, 4, self.C)
         tt = lambda v: torch.tensor(v, dtype=dtype, device=dev)  # noqa: E731
 
@@ -258,8 +263,7 @@ class Cavity:
                           largest_cell=float(g.widths.max()))
 
     def encode(self, x, y):
-        (ix, fx), (iy, fy) = self.grid.encode(x), self.grid.encode(y)
-        return torch.stack([ix, iy], 1), torch.stack([fx, fy], 1)
+        return torchpoly.encode([self.grid.kv] * 2, torch.stack([x, y], 1))
 
     def zeros(self, fields=4):
         return torch.zeros(*self.shape[:2], fields, self.C, dtype=self.dtype, device=self.dev)

@@ -56,32 +56,31 @@ struct CpuBackend {
 
 TORCH_LIBRARY(torchpoly, m) {
   m.def(
-      "forward(Tensor[] coefficients, Tensor?[] tables, int[] strides, Tensor interval, "
-      "Tensor frac, Tensor primal) -> Tensor");
+      "forward(Tensor[] coefficients, Tensor?[] tables, int[] strides, int[] extents, "
+      "Tensor interval, Tensor frac, Tensor primal) -> Tensor");
   m.def(
-      "adjoint(Tensor[] coefficients, Tensor?[] tables, int[] strides, Tensor interval, "
-      "Tensor frac, Tensor dual, int[] extents) -> Tensor");
+      "adjoint(Tensor[] coefficients, Tensor?[] tables, int[] strides, int[] extents, "
+      "Tensor interval, Tensor frac, Tensor dual) -> Tensor");
   m.def(
-      "forward_(Tensor[] coefficients, Tensor?[] tables, int[] strides, Tensor interval, "
-      "Tensor frac, Tensor primal, Tensor(a!) dual, bool accumulate=True) -> ()");
+      "forward_(Tensor[] coefficients, Tensor?[] tables, int[] strides, int[] extents, "
+      "Tensor interval, Tensor frac, Tensor primal, Tensor(a!) dual, bool accumulate=True) -> ()");
   m.def(
-      "adjoint_(Tensor[] coefficients, Tensor?[] tables, int[] strides, Tensor interval, "
-      "Tensor frac, Tensor dual, Tensor(a!) primal, bool accumulate=True) -> ()");
+      "adjoint_(Tensor[] coefficients, Tensor?[] tables, int[] strides, int[] extents, "
+      "Tensor interval, Tensor frac, Tensor dual, Tensor(a!) primal, bool accumulate=True) -> ()");
   m.def("_set_option(str name, int value) -> int", [](std::string name, int64_t value) {
     return set_option(name, value);
   });
   // The adjoint's order statistics (order.h), for tests: [pairs, changes,
   // WS(windows[0]), ...], the working sets averaged over `starts` windows.
   m.def(
-      "_order_stats(Tensor[] coefficients, Tensor?[] tables, int[] strides, Tensor interval, "
-      "Tensor frac, int[] extents, int[] windows, int starts) -> float[]",
+      "_order_stats(Tensor[] coefficients, Tensor?[] tables, int[] strides, int[] extents, "
+      "Tensor interval, Tensor frac, int[] windows, int starts) -> float[]",
       [](at::TensorList coefficients, const OptTensorList& tables, at::IntArrayRef strides,
-         const at::Tensor& interval, const at::Tensor& frac, at::IntArrayRef extents,
+         at::IntArrayRef extents, const at::Tensor& interval, const at::Tensor& frac,
          at::IntArrayRef windows, int64_t starts) {
         Prepared P = prepare(coefficients, tables, strides, interval, frac, frac.scalar_type(),
                              frac.device());
-        P.extents.assign(extents.begin(), extents.end());
-        TORCH_CHECK(static_cast<int64_t>(P.extents.size()) == P.ndim, kName, ": extents");
+        set_extents(P, extents);
         TORCH_CHECK(order_keys(P) <= kMaxOrderKeys, kName, ": too many cell keys");
         const ChangeCounts ch = change_counts(P);
         std::vector<double> out = {static_cast<double>(ch.pairs), static_cast<double>(ch.changes)};

@@ -43,8 +43,8 @@ struct Fixed {
   std::vector<at::Tensor> coefficients;
   OptTensorList tables;
   std::vector<int64_t> strides;
-  at::Tensor interval, frac;
   std::vector<int64_t> extents;  // of the primal grid
+  at::Tensor interval, frac;
 };
 
 at::Tensor call_forward(const Fixed& f, const at::Tensor& primal) {
@@ -52,8 +52,9 @@ at::Tensor call_forward(const Fixed& f, const at::Tensor& primal) {
       c10::Dispatcher::singleton()
           .findSchemaOrThrow("torchpoly::forward", "")
           .typed<at::Tensor(at::TensorList, const OptTensorList&, at::IntArrayRef,
-                            const at::Tensor&, const at::Tensor&, const at::Tensor&)>();
-  return op.call(f.coefficients, f.tables, f.strides, f.interval, f.frac, primal);
+                            at::IntArrayRef, const at::Tensor&, const at::Tensor&,
+                            const at::Tensor&)>();
+  return op.call(f.coefficients, f.tables, f.strides, f.extents, f.interval, f.frac, primal);
 }
 
 at::Tensor call_adjoint(const Fixed& f, const at::Tensor& dual) {
@@ -61,9 +62,9 @@ at::Tensor call_adjoint(const Fixed& f, const at::Tensor& dual) {
       c10::Dispatcher::singleton()
           .findSchemaOrThrow("torchpoly::adjoint", "")
           .typed<at::Tensor(at::TensorList, const OptTensorList&, at::IntArrayRef,
-                            const at::Tensor&, const at::Tensor&, const at::Tensor&,
-                            at::IntArrayRef)>();
-  return op.call(f.coefficients, f.tables, f.strides, f.interval, f.frac, dual, f.extents);
+                            at::IntArrayRef, const at::Tensor&, const at::Tensor&,
+                            const at::Tensor&)>();
+  return op.call(f.coefficients, f.tables, f.strides, f.extents, f.interval, f.frac, dual);
 }
 
 // The backward of forward (kForward) or of adjoint: the other operator.
@@ -122,28 +123,26 @@ bool needs_derivative(const at::Tensor& operand) {
 }
 
 at::Tensor forward_autograd(at::TensorList coefficients, const OptTensorList& tables,
-                            at::IntArrayRef strides, const at::Tensor& interval,
-                            const at::Tensor& frac, const at::Tensor& primal) {
+                            at::IntArrayRef strides, at::IntArrayRef extents,
+                            const at::Tensor& interval, const at::Tensor& frac,
+                            const at::Tensor& primal) {
   check_fixed(coefficients, frac);
-  Fixed fixed{coefficients.vec(), tables, strides.vec(), interval, frac, {}};
+  Fixed fixed{coefficients.vec(), tables, strides.vec(), extents.vec(), interval, frac};
   at::Tensor out;
   {
     at::AutoDispatchBelowADInplaceOrView guard;
-    out = call_forward(fixed, primal);  // validates primal's shape
+    out = call_forward(fixed, primal);
   }
-  if (needs_derivative(primal)) {
-    fixed.extents.assign(primal.sizes().begin(), primal.sizes().end() - 1);
-    differentiate<true>(out, primal, std::move(fixed));
-  }
+  if (needs_derivative(primal)) differentiate<true>(out, primal, std::move(fixed));
   return out;
 }
 
 at::Tensor adjoint_autograd(at::TensorList coefficients, const OptTensorList& tables,
-                            at::IntArrayRef strides, const at::Tensor& interval,
-                            const at::Tensor& frac, const at::Tensor& dual,
-                            at::IntArrayRef extents) {
+                            at::IntArrayRef strides, at::IntArrayRef extents,
+                            const at::Tensor& interval, const at::Tensor& frac,
+                            const at::Tensor& dual) {
   check_fixed(coefficients, frac);
-  Fixed fixed{coefficients.vec(), tables, strides.vec(), interval, frac, extents.vec()};
+  Fixed fixed{coefficients.vec(), tables, strides.vec(), extents.vec(), interval, frac};
   at::Tensor out;
   {
     at::AutoDispatchBelowADInplaceOrView guard;
@@ -153,8 +152,9 @@ at::Tensor adjoint_autograd(at::TensorList coefficients, const OptTensorList& ta
   return out;
 }
 
-using InplaceSig = void(at::TensorList, const OptTensorList&, at::IntArrayRef, const at::Tensor&,
-                        const at::Tensor&, const at::Tensor&, const at::Tensor&, bool);
+using InplaceSig = void(at::TensorList, const OptTensorList&, at::IntArrayRef, at::IntArrayRef,
+                        const at::Tensor&, const at::Tensor&, const at::Tensor&,
+                        const at::Tensor&, bool);
 
 // forward_ (kForward) or adjoint_: (..., operand, out, accumulate) writes out.
 template <bool kForward>
@@ -169,7 +169,7 @@ const c10::TypedOperatorHandle<InplaceSig>& inplace_op() {
 template <bool kForward>
 void inplace_autograd(c10::DispatchKeySet ks, at::TensorList coefficients,
                       const OptTensorList& tables, at::IntArrayRef strides,
-                      const at::Tensor& interval, const at::Tensor& frac,
+                      at::IntArrayRef extents, const at::Tensor& interval, const at::Tensor& frac,
                       const at::Tensor& operand, const at::Tensor& out, bool accumulate) {
   const char* name = kForward ? "forward_" : "adjoint_";
   const bool grad_mode = at::GradMode::is_enabled();
@@ -191,18 +191,19 @@ void inplace_autograd(c10::DispatchKeySet ks, at::TensorList coefficients,
               "forward-mode tangent; use forward / adjoint for derivatives");
   at::AutoDispatchBelowAutograd guard;
   inplace_op<kForward>().redispatch(ks & c10::after_autograd_keyset, coefficients, tables,
-                                    strides, interval, frac, operand, out, accumulate);
+                                    strides, extents, interval, frac, operand, out, accumulate);
 }
 
 template <bool kForward>
 void inplace_view(c10::DispatchKeySet ks, at::TensorList coefficients,
-                  const OptTensorList& tables, at::IntArrayRef strides,
+                  const OptTensorList& tables, at::IntArrayRef strides, at::IntArrayRef extents,
                   const at::Tensor& interval, const at::Tensor& frac, const at::Tensor& operand,
                   const at::Tensor& out, bool accumulate) {
   {
     at::AutoDispatchBelowADInplaceOrView guard;
     inplace_op<kForward>().redispatch(ks & c10::after_ADInplaceOrView_keyset, coefficients,
-                                      tables, strides, interval, frac, operand, out, accumulate);
+                                      tables, strides, extents, interval, frac, operand, out,
+                                      accumulate);
   }
   torch::autograd::impl::bump_version(out);
 }

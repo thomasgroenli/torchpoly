@@ -2,7 +2,8 @@
 
 A field u(x, t) is cubic B-splines in x (periodic, nx cells) and t (open
 uniform, nt cells, nt + 3 coefficients): coefficients of shape
-(nx, nt + 3, channels), the channels being independent problems.
+(nx, nt + 3, channels), the channels being independent problems. The knot
+vectors (knot_vectors) give both: torchpoly.encode locates points in them.
 
 A *term* is one tensor-product operator: per dimension, the polynomial
 pieces of the four slots on an interval (a derivative is the pieces
@@ -45,16 +46,34 @@ def product(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return np.stack([np.convolve(a[j], b[j]) for j in range(a.shape[0])])
 
 
-class Term:
-    """One tensor-product operator: per-dimension pieces (slots x powers)."""
+def knot_vectors(nx: int, nt: int, L: float, T: float):
+    """The knot vectors of x and t.
 
-    def __init__(self, px: np.ndarray, pt: np.ndarray, dev, dtype):
-        self.px, self.pt, self.dev, self.dtype = px, pt, dev, dtype
-        self.bases = [torch.tensor(px[None], dtype=dtype, device=dev),
-                      torch.tensor(pt[None], dtype=dtype, device=dev)]
+    x: nx cells on [0, L), periodic: nx coefficients.
+    t: nt cells on [0, T] and 3 more past T: nt + 3 cells and coefficients,
+    the open uniform cubic's. Slot j of cell i is coefficient i + j, so t in
+    [0, T) reaches coefficients 0 .. nt + 2 and never the knot vector's seam.
+    t = T is the start of cell nt, where the B-splines and their first two
+    derivatives equal their limits from below (slot 3, whose coefficient
+    wraps to 0, is 0 there)."""
+    ht = T / nt
+    kx = torchpoly.KnotVector(np.linspace(0, L, nx + 1))
+    kt = torchpoly.KnotVector(np.r_[np.linspace(0, T, nt + 1), T + ht * np.arange(1, 4)])
+    return kx, kt
+
+
+class Term:
+    """One tensor-product operator: per-dimension pieces (slots x powers) on
+    the knot vectors (kx, kt)."""
+
+    def __init__(self, px: np.ndarray, pt: np.ndarray, knots, dev, dtype):
+        self.px, self.pt, self.knots, self.dev, self.dtype = px, pt, knots, dev, dtype
+        self.bases = [torchpoly.Basis(torch.tensor(px[None], dtype=dtype, device=dev), knots[0]),
+                      torchpoly.Basis(torch.tensor(pt[None], dtype=dtype, device=dev), knots[1])]
 
     def times(self, other: 'Term') -> 'Term':
-        return Term(product(self.px, other.px), product(self.pt, other.pt), self.dev, self.dtype)
+        return Term(product(self.px, other.px), product(self.pt, other.pt), self.knots,
+                    self.dev, self.dtype)
 
 
 class Rows:
@@ -92,18 +111,6 @@ class Rows:
                 dual = (2.0 if i != j else 1.0) * self.coefs[i] * self.coefs[j] * w2
                 dual = torch.as_tensor(dual).expand(n, ch).contiguous()
                 torchpoly.adjoint_(self._products[key].bases, self.iv, self.fr, dual, out)
-
-
-def encode(x, t, nx, nt, hx, ht, dtype):
-    """(interval, frac) for points (x, t): x periodic, t open (t = T is the
-    end of the last interval). NaN coordinates give a NaN fraction: the
-    point is masked."""
-    sx, st = x / hx, t / ht
-    ix = torch.floor(torch.nan_to_num(sx)).clamp(0, nx - 1)
-    it = torch.floor(torch.nan_to_num(st)).clamp(0, nt - 1)
-    interval = torch.stack([ix, it], 1).to(torch.int32)
-    frac = torch.stack([sx - ix, st - it], 1).to(dtype)
-    return interval, frac
 
 
 def gauss_points(nx, nt, hx, ht, dev, dtype):

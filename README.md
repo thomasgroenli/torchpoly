@@ -22,22 +22,24 @@ pip wheels plus `nvidia-cuda-crt` (the runtime headers' `crt/` part), e.g.
 ```python
 import torch, torchpoly
 
-# One basis per dimension: (period, order, degp1) polynomial coefficients.
-cubic = torchpoly.Basis(coefficients)                 # stride 1, identity table
-interval, frac = torchpoly.split(x.double())          # x in interval units, (n, ndim)
+# One basis per dimension: a knot vector and (period, order, degp1)
+# polynomial coefficients; here periodic, n = 64 intervals and coefficients.
+kv = torchpoly.KnotVector(torch.linspace(0, 1, 65))
+cubic = torchpoly.Basis(coefficients, kv)             # stride 1, identity table
+interval, frac = torchpoly.encode([cubic] * 3, x.double())   # x: (n, 3) positions
 frac = frac.float()
 
 dual = torchpoly.forward([cubic] * 3, interval, frac, primal)        # (n, channels)
-grid = torchpoly.adjoint([cubic] * 3, interval, frac, dual, primal.shape[:-1])
+grid = torchpoly.adjoint([cubic] * 3, interval, frac, dual)          # (64, 64, 64, channels)
 
 # In place, accumulating (or overwriting with accumulate=False):
 torchpoly.forward_([cubic] * 3, interval, frac, primal, dual)        # dual   += A primal
 torchpoly.adjoint_([cubic] * 3, interval, frac, dual, grid)          # primal += Aᵀ dual
 ```
 
-`primal` has shape `(*extents, channels)`, dimension 0 slowest. Every
-floating tensor of a call (coefficients, `frac`, primal, dual) shares one
-dtype, float32 or float64; `interval` is int32.
+`primal` has shape `(*extents, channels)`, the bases' extents, dimension 0
+slowest. Every floating tensor of a call (coefficients, `frac`, primal,
+dual) shares one dtype, float32 or float64; `interval` is int32.
 
 ## The operator
 
@@ -64,7 +66,8 @@ interval `ix` weights cell `ix + j`.
 dimension) is how often the polynomials repeat along the intervals, and
 `stride` is how many cells each interval moves forward. A quadratic Lagrange
 element (shared vertices plus a midpoint) has period 1, order 3 and stride
-2: interval `ix` weights cells `2ix`, `2ix + 1` and `2ix + 2`.
+2: interval `ix` weights cells `2ix`, `2ix + 1` and `2ix + 2`, and its
+extent is `2n`.
 
 **Masking.** A sample with a NaN fraction in any dimension is masked: its row
 of `A` is zero and nothing is written for it. The functional `forward` gives
@@ -76,20 +79,60 @@ of ±inf is not a mask (the polynomials are evaluated there).
 `accumulate=False` overwrites: `forward_` writes every unmasked row,
 `adjoint_` clears the grid first.
 
+## Bases and knot vectors
+
+`torchpoly.Basis(coefficients, knots, stride=1, table=None, extent=None)`
+is one dimension: a knot vector, the pieces and their addressing. The
+convention is gsvk's (`Space1D`, `KnotVector`).
+
+- **`knots`** is a `torchpoly.KnotVector` (or its positions), with `n`
+  intervals. `torchpoly.encode(bases, x)` locates world positions `x`,
+  `(samples, ndim)`, in each dimension's knot vector and gives `(interval,
+  frac)`, the intervals in `[0, n)`. Its oracle is `KnotVector.encode`.
+- **`extent`** is the number of coefficients along the dimension, the
+  primal's extent. The default is `n · |stride|` (`n` at stride 1); a stride
+  of 0 needs it given.
+- **Checked:** `period` and `table_period` divide `n`, and `extent`
+  divides `n · stride`. The pieces and the table then tile the knot vector,
+  and an address past `extent` at the seam continues the pattern from the
+  start: intervals `I` and `I + n` are the same interval, so the operators
+  take any interval index.
+
+A knot vector is always periodic, with period `knots[-1] − knots[0]`.
+Positions outside it wrap, and its last knot is its first. Boundaries are
+knots, never a mode of `encode`:
+
+- **Padding** (`left_pad(k)`, `right_pad(k)`) repeats an end knot: zero-width
+  intervals that shape clamped B-splines and that no position lands in.
+- **Ghost knots** (`left_pad_inf(k)`, `right_pad_inf(k)`) add ±∞ knots, and
+  the seam lies inside the unbounded interval. Positions past the finite
+  knots land there at fraction 0 (±∞ at the asymptotic end), so it holds a
+  saturation coefficient: one shared with a ghost on one side, one per side
+  with ghosts on both. Its pieces must be constant (not checked).
+- **An open domain** is knots continued past it. A cubic on `nt` cells of
+  `[0, T]` with `nt + 3` coefficients has the knots continued 3 cells past
+  `T`: `nt + 3` intervals, and slot `j` of interval `i` is coefficient `i +
+  j`. Positions in `[0, T)` never reach the seam. `T` itself is the start
+  of cell `nt`, where the B-splines and their first two derivatives equal
+  their limits from below, because slot 3 is 0 there.
+
+NaN positions, and ±∞ on a periodic knot vector, give a NaN fraction: the
+mask.
+
 ## Operators
 
 | Python | `torch.ops.torchpoly` | |
 |---|---|---|
 | `forward(bases, interval, frac, primal)` | `forward` | new dual; autograd in `primal` |
-| `adjoint(bases, interval, frac, dual, extents)` | `adjoint` | new primal; autograd in `dual` |
+| `adjoint(bases, interval, frac, dual)` | `adjoint` | new primal; autograd in `dual` |
 | `forward_(..., primal, dual, accumulate=True)` | `forward_` | in place, not differentiable |
 | `adjoint_(..., dual, primal, accumulate=True)` | `adjoint_` | in place, not differentiable |
-| `split(x)` | | `interval + frac` coordinates to `(interval, frac)` |
+| `encode(bases, x)` | | world positions to `(interval, frac)` |
 | `reference.forward / adjoint` | | float64 NumPy oracle, from the definition |
 
-`bases` is a list with one `torchpoly.Basis(coefficients, stride=1,
-table=None)`, or a bare coefficient tensor, per dimension. The schema-level
-ops take `(coefficients, tables, strides)` lists.
+`bases` is a list with one `torchpoly.Basis` per dimension; each operator
+takes the primal's extents from it. The schema-level ops take
+`(coefficients, tables, strides, extents)` lists.
 
 Autograd covers `primal` and `dual` in both modes: `backward` and
 `torch.autograd.grad` (also double backward), `torch.autograd.forward_ad`,
@@ -112,7 +155,7 @@ one overwrites a tensor it saved.
 
 - 1 to 32 dimensions; at most 2³¹ − 1 combinations of slots per sample
   (the product of the orders) and 2³¹ − 1 primal elements.
-- `|stride| < 2³¹`; table entries are int32.
+- `|stride| < 2³¹` and `extent < 2³¹`; table entries are int32.
 
 ## CUDA kernels
 
@@ -206,13 +249,34 @@ physics weight with the truth's own best fit.
 python examples/burgers.py --device cuda:0 --out burgers
 ```
 
+[examples/navier_stokes.py](examples/navier_stokes.py) is the 3D + time
+version: a decaying turbulent flow in a periodic box (a pseudo-spectral
+truth), observed only through the noisy velocities of 250 to 2000 drifting
+particles. Velocity, vorticity and Bernoulli pressure are cubic B-splines in
+`(x, y, z, t)`, fitted by Gauss–Newton to the data and the first-order
+Navier–Stokes rows (momentum in rotational form, vorticity, mass). Every row
+is a pointwise function of five spline operators (value, `∂x`, `∂y`, `∂z`,
+`∂t`), so torchpoly applies them and their adjoints over all 7 fields × 4
+scenarios per call. `torch.func` differentiates the pointwise part, and the
+Jacobi diagonal comes out exact. The solve runs coarse to fine, with the
+splines refined exactly between grids. With 2000 particles the velocity
+error is 8.7 %, against 20 % for a velocity-only fit with smoothness and
+continuity. The pressure, never observed, comes out at 20 %. It also
+compares against the truth's own best spline fit and checks `Jᵀr` against
+autograd in reverse and forward mode.
+
+```sh
+python examples/navier_stokes.py --device cuda:0 --out navier_stokes
+```
+
 ## Example: lid-driven cavity
 
 [examples/cavity.py](examples/cavity.py) is the lid-driven cavity at Re =
 100, 400 and 1000 against Ghia, Ghia & Shin (1982): steady Navier–Stokes in
 velocity–vorticity–pressure form (first order), each field cubic B-splines
-on a grid graded towards the walls (a basis of period `n`: one coefficient
-row per interval), fitted by Gauss–Newton least squares with continuation
+on a grid graded towards the walls (a knot vector continued 3 cells past
+the wall at 1, and a basis of period `n + 3`: one coefficient row per
+interval), fitted by Gauss–Newton least squares with continuation
 in Re. The state is `(n + 3, n + 3, 4 fields × 3 Reynolds numbers)`, so each
 derivative at each set of points is one `forward` or `adjoint` call over all
 twelve channels. It compares the centreline velocities and the primary
@@ -246,6 +310,6 @@ csrc/order.{h,cpp}     the adjoint's sample-order measurement
 csrc/cuda/kernels.cuh  CUDA kernels (compiled at run time)
 csrc/cuda/jit.{h,cpp}  NVRTC compilation and the kernel caches
 csrc/cuda/ops_cuda.cpp launch configuration, CUDA registration
-torchpoly/             Python API, fake kernels, reference oracle
+torchpoly/             Python API (Basis, encode), KnotVector, fake kernels, reference oracle
 tests/  bench/
 ```

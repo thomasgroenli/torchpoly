@@ -30,12 +30,14 @@ EXTENT = {1: 1000, 2: 64, 3: 16, 4: 8, 5: 6, 6: 4}
 
 def problem(ndim, n, channels, order, extent, samples, device, dtype, seed=0):
     rng = np.random.default_rng(seed)
-    coefs = [torch.tensor(rng.standard_normal((extent, order, order)), dtype=dtype, device=device)
+    knots = torchpoly.KnotVector(np.arange(extent + 1.0))       # unit cells, periodic
+    coefs = [torchpoly.Basis(torch.tensor(rng.standard_normal((extent, order, order)),
+                                          dtype=dtype, device=device), knots)
              for _ in range(ndim)]
     x = rng.uniform(0, extent, (n, ndim))
     if samples == 'sorted':
         x = x[np.lexsort(np.floor(x).T[::-1])]
-    interval, frac = torchpoly.split(torch.tensor(x, device=device))
+    interval, frac = torchpoly.encode(coefs, torch.tensor(x, device=device))
     frac = frac.to(dtype)
     primal = torch.tensor(rng.standard_normal((extent,) * ndim + (channels,)), dtype=dtype,
                           device=device)

@@ -38,7 +38,8 @@ import numpy as np
 import torch
 
 import torchpoly
-from spacetime import CUBIC, Rows, Term, derivative, encode, gauss_points, normal_operator, pcg
+from spacetime import (CUBIC, Rows, Term, derivative, gauss_points, knot_vectors,
+                       normal_operator, pcg)
 
 
 def truth(x, t, amp, phase, a, nu):
@@ -84,11 +85,12 @@ def main():
     nx, nt = 64, 64
     hx, ht = L / nx, T / nt
     ext = [nx, nt + 3]                     # periodic x; open uniform cubic in t
+    kv = knot_vectors(nx, nt, L, T)
     B = CUBIC
     Bx1, Bx2, Bt1, Bt2 = (derivative(B, 1, hx), derivative(B, 2, hx),
                           derivative(B, 1, ht), derivative(B, 2, ht))
-    value = Term(B, B, dev, dtype)
-    d_iv, d_fr = encode(tt(xs), tt(ts), nx, nt, hx, ht, dtype)
+    value = Term(B, B, kv, dev, dtype)
+    d_iv, d_fr = torchpoly.encode(kv, torch.stack([tt(xs), tt(ts)], 1))
     q_iv, q_fr, q_w = gauss_points(nx, nt, hx, ht, dev, dtype)
     data = Rows(d_iv, d_fr, torch.full((len(xs),), 1 / sigma, dtype=dtype, device=dev),
                 [value])
@@ -99,17 +101,17 @@ def main():
         g[:, :3] += a * Bx1
         g[:, :2] -= nu * Bx2
         return Rows(q_iv, q_fr, lam * q_w.sqrt(),
-                    [Term(B, Bt1, dev, dtype), Term(g, B, dev, dtype)])
+                    [Term(B, Bt1, kv, dev, dtype), Term(g, B, kv, dev, dtype)])
 
     def smooth_rows(mu):
-        return [Rows(q_iv, q_fr, mu * q_w.sqrt(), [Term(Bx2, B, dev, dtype)]),
-                Rows(q_iv, q_fr, mu * q_w.sqrt(), [Term(B, Bt2, dev, dtype)])]
+        return [Rows(q_iv, q_fr, mu * q_w.sqrt(), [Term(Bx2, B, kv, dev, dtype)]),
+                Rows(q_iv, q_fr, mu * q_w.sqrt(), [Term(B, Bt2, kv, dev, dtype)])]
 
     # Dense grid for the error against the truth.
     gx = torch.linspace(0, L, 257, dtype=dtype, device=dev)[:-1]
     gt = torch.linspace(0, T, 101, dtype=dtype, device=dev)
     GX, GT = torch.meshgrid(gx, gt, indexing='ij')
-    g_iv, g_fr = encode(GX.ravel(), GT.ravel(), nx, nt, hx, ht, dtype)
+    g_iv, g_fr = torchpoly.encode(kv, torch.stack([GX.ravel(), GT.ravel()], 1))
     u_true = truth(GX.ravel(), GT.ravel(), amp, phase, a_true, nu)
 
     def solve(prior: list[Rows], tol=1e-9, maxit=20000):

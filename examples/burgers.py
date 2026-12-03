@@ -54,7 +54,8 @@ import numpy as np
 import torch
 
 import torchpoly
-from spacetime import CUBIC, Rows, Term, derivative, encode, gauss_points, normal_operator, pcg
+from spacetime import (CUBIC, Rows, Term, derivative, gauss_points, knot_vectors,
+                       normal_operator, pcg)
 
 
 class Hopf:
@@ -120,13 +121,14 @@ class Assimilation:
         self.nx, self.nt = nx, nt
         hx, ht = self.L / nx, self.T / nt
         self.ext = [nx, nt + 3]
+        kv = self.kv = knot_vectors(nx, nt, self.L, self.T)
         B = CUBIC
-        self.value = Term(B, B, dev, dtype)
-        self.d_x = Term(derivative(B, 1, hx), B, dev, dtype)
-        self.d_xx = Term(derivative(B, 2, hx), B, dev, dtype)
-        self.d_t = Term(B, derivative(B, 1, ht), dev, dtype)
-        self.d_tt = Term(B, derivative(B, 2, ht), dev, dtype)
-        self.d_iv, self.d_fr = encode(tt(xs), tt(ts), nx, nt, hx, ht, dtype)
+        self.value = Term(B, B, kv, dev, dtype)
+        self.d_x = Term(derivative(B, 1, hx), B, kv, dev, dtype)
+        self.d_xx = Term(derivative(B, 2, hx), B, kv, dev, dtype)
+        self.d_t = Term(B, derivative(B, 1, ht), kv, dev, dtype)
+        self.d_tt = Term(B, derivative(B, 2, ht), kv, dev, dtype)
+        self.d_iv, self.d_fr = torchpoly.encode(kv, torch.stack([tt(xs), tt(ts)], 1))
         self.q_iv, self.q_fr, q_w = gauss_points(nx, nt, hx, ht, dev, dtype)
         self.q_sw = q_w.sqrt()
         self.data = Rows(self.d_iv, self.d_fr,
@@ -137,7 +139,7 @@ class Assimilation:
         self.gx = torch.linspace(0, self.L, 385, dtype=dtype, device=dev)[:-1]
         self.gt = torch.linspace(0, self.T, 121, dtype=dtype, device=dev)
         GX, GT = torch.meshgrid(self.gx, self.gt, indexing='ij')
-        self.g_iv, self.g_fr = encode(GX.ravel(), GT.ravel(), nx, nt, hx, ht, dtype)
+        self.g_iv, self.g_fr = torchpoly.encode(kv, torch.stack([GX.ravel(), GT.ravel()], 1))
         self.u_true = self.truth(GX.ravel(), GT.ravel()).reshape(len(self.gx), len(self.gt), C)
         mean = self.u_true.mean(dim=(0, 1))
         self.fluct = (self.u_true - mean).square().mean(dim=(0, 1)).sqrt()

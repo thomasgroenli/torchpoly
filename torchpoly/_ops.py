@@ -4,101 +4,223 @@ csrc/autograd.cpp."""
 
 from __future__ import annotations
 
-from typing import NamedTuple, Sequence
+import dataclasses
+import operator
+from typing import Sequence
 
 import torch
 
 from . import _C  # noqa: F401  (registers torch.ops.torchpoly.*)
+from .knots import KnotVector
 
 _ops = torch.ops.torchpoly
 
+_I32_MIN, _I32_MAX = -2 ** 31, 2 ** 31 - 1
 
-class Basis(NamedTuple):
-    """One dimension of a tensor-product basis.
+
+def _int32(v, what: str) -> int:
+    if isinstance(v, bool):
+        raise TypeError(f'Basis: {what} must be an integer, got {v!r}')
+    v = operator.index(v)
+    if not _I32_MIN <= v <= _I32_MAX:
+        raise ValueError(f'Basis: {what} {v} does not fit int32')
+    return v
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
+class Basis:
+    """One dimension of a tensor-product basis: a knot vector, polynomial
+    pieces and their addressing (gsvk's ``Space1D``).
 
     coefficients : ``(period, order, degp1)`` float tensor. ``[r, j, k]`` is
                    the k-th coefficient (low to high) of slot j's polynomial
-                   on intervals ``ix`` with ``ix mod period == r``, in the
+                   on intervals ``I`` with ``I mod period == r``, in the
                    fraction ``f`` across the interval.
-    stride       : the cell of slot j is ``(ix * stride + table[t, j]) mod
-                   extent`` with ``t = ix mod table_period``.
+    knots        : the :class:`~torchpoly.KnotVector` (or its knots) that
+                   :func:`encode` locates positions in; ``n =
+                   knots.n_intervals``. Always periodic: boundaries are
+                   padding and ±∞ ghost knots (torchpoly/knots.py).
+    stride       : the cell of slot j on interval ``I`` is ``(I * stride +
+                   table[I mod table_period, j]) mod extent``.
     table        : ``(table_period, order)`` int32 tensor, or None for the
-                   identity table ``[[0, 1, ..., order - 1]]``.
+                   identity ``[[0, 1, ..., order - 1]]``.
+    extent       : the number of coefficients along this dimension (the
+                   primal's extent). The default is ``n * |stride|``: ``n``
+                   for stride 1, ``n * order`` for a discontinuous basis with
+                   stride ``order``. A stride of 0 needs it given.
+
+    Checked here (ValueError): every size at least 1, the table ``order``
+    wide, the stride and extent within int32, ``period`` and
+    ``table_period`` dividing ``n``, and ``extent`` dividing ``n * stride``. The pieces and
+    the table then tile the knot vector, and an address past ``extent`` at
+    the seam continues the pattern from the start: intervals ``I`` and ``I +
+    n`` are the same interval.
+
+    Not checked (the values are not read): finite coefficients, and only
+    constant terms on an interval of infinite width, where :func:`encode`
+    puts finite positions at fraction 0 and ±∞ at 1.
     """
 
     coefficients: torch.Tensor
+    knots: KnotVector
     stride: int = 1
     table: torch.Tensor | None = None
+    extent: int | None = None
+
+    def __post_init__(self):
+        put = lambda k, v: object.__setattr__(self, k, v)  # noqa: E731
+        c = self.coefficients
+        if not isinstance(c, torch.Tensor):
+            raise TypeError(f'Basis: coefficients must be a tensor, got {type(c).__name__}')
+        if c.dim() != 3 or min(c.shape) < 1:
+            raise ValueError('Basis: coefficients must be (period, order, degp1) with every '
+                             f'size at least 1, got shape {tuple(c.shape)}')
+        knots = self.knots if isinstance(self.knots, KnotVector) else KnotVector(self.knots)
+        n, order = knots.n_intervals, c.shape[1]
+        t = self.table
+        if t is not None:
+            if not isinstance(t, torch.Tensor):
+                raise TypeError(f'Basis: table must be a tensor or None, got {type(t).__name__}')
+            if t.dim() != 2 or t.shape[0] < 1 or t.shape[1] != order:
+                raise ValueError(f'Basis: table must be (table_period, order={order}), got '
+                                 f'shape {tuple(t.shape)}')
+        stride = _int32(self.stride, 'stride')
+        if self.extent is None:
+            if stride == 0:
+                raise ValueError('Basis: a stride of 0 needs an explicit extent')
+            extent = _int32(n * abs(stride), 'extent n * |stride| =')
+        else:
+            extent = _int32(self.extent, 'extent')
+        if extent < 1:
+            raise ValueError(f'Basis: extent must be at least 1, got {extent}')
+        period, table_period = c.shape[0], 1 if t is None else t.shape[0]
+        if n % period:
+            raise ValueError(f'Basis: period {period} does not divide the knot '
+                             f"vector's {n} intervals")
+        if n % table_period:
+            raise ValueError(f'Basis: table_period {table_period} does not divide the knot '
+                             f"vector's {n} intervals")
+        if (n * stride) % extent:
+            raise ValueError(f'Basis: extent {extent} does not divide n * stride = {n} * '
+                             f'{stride}: addresses past the seam would alias coefficients '
+                             'instead of repeating')
+        put('knots', knots)
+        put('stride', stride)
+        put('extent', extent)
+
+    @property
+    def n(self) -> int:
+        """The knot vector's interval count."""
+        return self.knots.n_intervals
+
+    @property
+    def period(self) -> int:
+        """The coefficients' period: how often the polynomials repeat."""
+        return self.coefficients.shape[0]
+
+    @property
+    def order(self) -> int:
+        return self.coefficients.shape[1]
+
+    @property
+    def degp1(self) -> int:
+        return self.coefficients.shape[2]
+
+    @property
+    def table_period(self) -> int:
+        """The table's period (1 for the identity table)."""
+        return 1 if self.table is None else self.table.shape[0]
+
+    def __repr__(self):
+        return (f'Basis(n={self.n}, period={self.period}, order={self.order}, '
+                f'degp1={self.degp1}, table_period={self.table_period}, stride={self.stride}, '
+                f'extent={self.extent})')
 
 
-def _unpack(bases) -> tuple[list[torch.Tensor], list[torch.Tensor | None], list[int]]:
-    if isinstance(bases, (torch.Tensor, Basis)):
+def _unpack(bases) -> tuple[list[torch.Tensor], list[torch.Tensor | None], list[int], list[int]]:
+    if isinstance(bases, Basis):
         bases = [bases]
-    coefficients, tables, strides = [], [], []
+    coefficients, tables, strides, extents = [], [], [], []
     for b in bases:
-        if isinstance(b, torch.Tensor):
-            b = Basis(b)
-        elif not isinstance(b, Basis):
-            b = Basis(*b)
+        if not isinstance(b, Basis):
+            raise TypeError(f'expected a torchpoly.Basis per dimension, got {type(b).__name__}')
         coefficients.append(b.coefficients)
         tables.append(b.table)
-        strides.append(int(b.stride))
-    return coefficients, tables, strides
+        strides.append(b.stride)
+        extents.append(b.extent)
+    return coefficients, tables, strides, extents
 
 
-def forward(bases: Sequence[Basis | torch.Tensor], interval: torch.Tensor, frac: torch.Tensor,
+def encode(bases: Sequence[Basis | KnotVector],
+           x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """World positions to ``(interval, frac)``: per dimension, the position
+    located in that basis's knot vector (:meth:`KnotVector.encode`, on
+    tensors). ``x`` is ``(n, ndim)``; ``bases`` has a :class:`Basis` or a
+    :class:`KnotVector` per dimension.
+
+    Returns the int32 intervals, in ``[0, n_intervals)``, and the fractions
+    in ``[0, 1]``, in ``x``'s dtype (the knots are rounded to it): encode in
+    float64 and cast ``frac`` for float32 operators to keep the fraction
+    exact far from the origin. A NaN position, or ±∞ on a periodic knot
+    vector, gives interval 0 and a NaN fraction, which masks the sample."""
+    if isinstance(bases, (Basis, KnotVector)):
+        bases = [bases]
+    if not isinstance(x, torch.Tensor) or not x.is_floating_point():
+        raise TypeError(f'encode: x must be a floating tensor, got '
+                        f'{getattr(x, "dtype", type(x).__name__)}')
+    if x.dim() != 2 or x.shape[1] != len(bases):
+        raise ValueError(f'encode: x has shape {tuple(x.shape)}; expected (n, {len(bases)})')
+    intervals, fracs = [], []
+    for d, b in enumerate(bases):
+        kv = b.knots if isinstance(b, Basis) else b
+        if not isinstance(kv, KnotVector):
+            raise TypeError(f'encode: expected a Basis or KnotVector per dimension, got '
+                            f'{type(b).__name__}')
+        i, f = kv.encode_tensor(x[:, d])
+        intervals.append(i)
+        fracs.append(f)
+    return torch.stack(intervals, 1).to(torch.int32), torch.stack(fracs, 1)
+
+
+def forward(bases: Sequence[Basis], interval: torch.Tensor, frac: torch.Tensor,
             primal: torch.Tensor) -> torch.Tensor:
     """``dual = A(x) primal``: the values at the samples, ``(n, channels)``.
 
-    ``bases`` has one :class:`Basis` (or bare coefficient tensor) per
-    dimension; ``interval`` (int32) and ``frac`` are ``(n, ndim)``; ``primal``
-    is ``(*extents, channels)``. A masked sample (a NaN fraction in any
-    dimension) gets a zero row. Differentiable with respect to ``primal``."""
-    c, t, s = _unpack(bases)
-    return _ops.forward(c, t, s, interval, frac, primal)
+    ``bases`` has one :class:`Basis` per dimension; ``interval`` (int32) and
+    ``frac`` are ``(n, ndim)``, as :func:`encode` gives them (any interval
+    index works: ``I`` and ``I + n`` are the same interval); ``primal`` is
+    ``(*extents, channels)`` with the bases' extents. A masked sample (a NaN
+    fraction in any dimension) gets a zero row. Differentiable with respect
+    to ``primal``."""
+    c, t, s, e = _unpack(bases)
+    return _ops.forward(c, t, s, e, interval, frac, primal)
 
 
-def adjoint(bases: Sequence[Basis | torch.Tensor], interval: torch.Tensor, frac: torch.Tensor,
-            dual: torch.Tensor, extents: Sequence[int]) -> torch.Tensor:
-    """``primal = A(x)^T dual``: a new ``(*extents, channels)`` grid.
-    Masked samples contribute nothing. Differentiable with respect to
-    ``dual``."""
-    c, t, s = _unpack(bases)
-    return _ops.adjoint(c, t, s, interval, frac, dual, [int(e) for e in extents])
+def adjoint(bases: Sequence[Basis], interval: torch.Tensor, frac: torch.Tensor,
+            dual: torch.Tensor) -> torch.Tensor:
+    """``primal = A(x)^T dual``: a new ``(*extents, channels)`` grid, with the
+    bases' extents. Masked samples contribute nothing. Differentiable with
+    respect to ``dual``."""
+    c, t, s, e = _unpack(bases)
+    return _ops.adjoint(c, t, s, e, interval, frac, dual)
 
 
-def forward_(bases: Sequence[Basis | torch.Tensor], interval: torch.Tensor, frac: torch.Tensor,
+def forward_(bases: Sequence[Basis], interval: torch.Tensor, frac: torch.Tensor,
              primal: torch.Tensor, dual: torch.Tensor, *, accumulate: bool = True) -> None:
     """In place: ``dual += A(x) primal``, or with ``accumulate=False``
     ``dual = A(x) primal``. Nothing is written for a masked sample, so its
     row keeps what it held in either mode. Not differentiable."""
-    c, t, s = _unpack(bases)
-    _ops.forward_(c, t, s, interval, frac, primal, dual, accumulate)
+    c, t, s, e = _unpack(bases)
+    _ops.forward_(c, t, s, e, interval, frac, primal, dual, accumulate)
 
 
-def adjoint_(bases: Sequence[Basis | torch.Tensor], interval: torch.Tensor, frac: torch.Tensor,
+def adjoint_(bases: Sequence[Basis], interval: torch.Tensor, frac: torch.Tensor,
              dual: torch.Tensor, primal: torch.Tensor, *, accumulate: bool = True) -> None:
     """In place: ``primal += A(x)^T dual``, or with ``accumulate=False``
-    ``primal = A(x)^T dual`` (the grid is cleared first). Not
-    differentiable."""
-    c, t, s = _unpack(bases)
-    _ops.adjoint_(c, t, s, interval, frac, dual, primal, accumulate)
-
-
-def split(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Coordinates in interval units (``interval + frac``) to ``(interval,
-    frac)``: the int32 floor and the fraction in [0, 1), computed in the
-    input's precision and returned in it. Pass float64 to keep the fraction
-    exact at large intervals and cast ``frac`` afterwards. NaN stays NaN
-    (interval 0), the mask. Raises if a floor is outside int32."""
-    if not x.is_floating_point():
-        raise TypeError(f'split: expected a floating tensor, got {x.dtype}')
-    nan = torch.isnan(x)
-    i = torch.floor(torch.where(nan, torch.zeros_like(x), x))
-    lo, hi = -2.0 ** 31, 2.0 ** 31 - 1
-    if i.numel() and bool(((i < lo) | (i > hi)).any()):
-        raise ValueError('split: an interval index is outside int32')
-    return i.to(torch.int32), x - i
+    ``primal = A(x)^T dual`` (the grid is cleared first). ``primal`` is
+    ``(*extents, channels)`` with the bases' extents. Not differentiable."""
+    c, t, s, e = _unpack(bases)
+    _ops.adjoint_(c, t, s, e, interval, frac, dual, primal, accumulate)
 
 
 def set_option(name: str, value: int) -> int:
@@ -114,23 +236,23 @@ def set_option(name: str, value: int) -> int:
 # ---------------------------------------------------------------------------
 
 @torch.library.register_fake('torchpoly::forward')
-def _forward_fake(coefficients, tables, strides, interval, frac, primal):
+def _forward_fake(coefficients, tables, strides, extents, interval, frac, primal):
     return primal.new_empty((interval.shape[0], primal.shape[-1]))
 
 
 @torch.library.register_fake('torchpoly::adjoint')
-def _adjoint_fake(coefficients, tables, strides, interval, frac, dual, extents):
+def _adjoint_fake(coefficients, tables, strides, extents, interval, frac, dual):
     return dual.new_empty((*extents, dual.shape[-1]))
 
 
 @torch.library.register_fake('torchpoly::forward_')
-def _forward_inplace_fake(coefficients, tables, strides, interval, frac, primal, dual,
+def _forward_inplace_fake(coefficients, tables, strides, extents, interval, frac, primal, dual,
                           accumulate=True):
     return None
 
 
 @torch.library.register_fake('torchpoly::adjoint_')
-def _adjoint_inplace_fake(coefficients, tables, strides, interval, frac, dual, primal,
+def _adjoint_inplace_fake(coefficients, tables, strides, extents, interval, frac, dual, primal,
                           accumulate=True):
     return None
 
@@ -160,12 +282,12 @@ def _select(arg, dim, i):
 
 
 def _vmap_rule(op):
-    # args: coefficients, tables, strides, interval, frac, operand[, extents]
+    # args: coefficients, tables, strides, extents, interval, frac, operand
     def rule(info, in_dims, *args):
-        operand_dim = in_dims[5]
-        if not _any_batched(in_dims[:5]) and operand_dim is not None:
-            x = args[5].movedim(operand_dim, -2)               # (..., batch, channels)
-            y = op(*args[:5], x.flatten(-2), *args[6:])
+        operand_dim = in_dims[6]
+        if not _any_batched(in_dims[:6]) and operand_dim is not None:
+            x = args[6].movedim(operand_dim, -2)               # (..., batch, channels)
+            y = op(*args[:6], x.flatten(-2))
             return y.unflatten(-1, (info.batch_size, x.shape[-1])), y.dim() - 1
         ys = [op(*(_select(a, d, i) for a, d in zip(args, in_dims)))
               for i in range(info.batch_size)]

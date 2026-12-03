@@ -1,9 +1,12 @@
 // The four operators, written once over a backend (CPU or CUDA).
 //
 //   forward(...,  primal)            -> dual    = A primal (masked rows zero)
-//   adjoint(...,  dual, extents)     -> primal  = A^T dual
+//   adjoint(...,  dual)              -> primal  = A^T dual
 //   forward_(..., primal, dual, acc)    dual   (+)= A primal (masked rows untouched)
 //   adjoint_(..., dual, primal, acc)    primal (+)= A^T dual
+//
+// Each takes the bases' extents, the primal grid's shape: a primal it is
+// given must have it, and adjoint allocates one of it.
 //
 // A Backend provides
 //   template <typename T> static void forward(const Problem<T>&);
@@ -38,10 +41,6 @@ void run_adjoint(const Prepared& P, const at::Tensor& src, const at::Tensor& dst
   });
 }
 
-inline void set_extents(Prepared& P, at::IntArrayRef shape) {
-  P.extents.assign(shape.begin(), shape.begin() + P.ndim);
-}
-
 inline void check_no_overlap(const at::Tensor& out, const Prepared& P, const at::Tensor& other,
                              const char* what) {
   TORCH_CHECK(at::has_internal_overlap(out) != at::MemOverlap::Yes, kName, ": ", what,
@@ -56,16 +55,16 @@ inline void check_no_overlap(const at::Tensor& out, const Prepared& P, const at:
 
 template <class Backend>
 at::Tensor forward_op(at::TensorList coefficients, const OptTensorList& tables,
-                      at::IntArrayRef strides, const at::Tensor& interval, const at::Tensor& frac,
-                      const at::Tensor& primal) {
+                      at::IntArrayRef strides, at::IntArrayRef extents, const at::Tensor& interval,
+                      const at::Tensor& frac, const at::Tensor& primal) {
   typename Backend::Guard guard(primal.device());
   Prepared P = prepare(coefficients, tables, strides, interval, frac, primal.scalar_type(),
                        primal.device());
+  set_extents(P, extents);
   TORCH_CHECK(primal.dim() == P.ndim + 1, kName, ": primal has shape ", primal.sizes(),
               "; expected ", P.ndim, " extents and the channels");
   P.channels = primal.size(-1);
   check_primal_shape(P, primal.sizes(), P.channels, "primal");
-  set_extents(P, primal.sizes());
   const at::Tensor src = primal.contiguous();
   at::Tensor dual = at::empty({P.n, P.channels}, primal.options());
   run_forward<Backend>(P, src, dual, kFill);
@@ -74,38 +73,33 @@ at::Tensor forward_op(at::TensorList coefficients, const OptTensorList& tables,
 
 template <class Backend>
 at::Tensor adjoint_op(at::TensorList coefficients, const OptTensorList& tables,
-                      at::IntArrayRef strides, const at::Tensor& interval, const at::Tensor& frac,
-                      const at::Tensor& dual, at::IntArrayRef extents) {
+                      at::IntArrayRef strides, at::IntArrayRef extents, const at::Tensor& interval,
+                      const at::Tensor& frac, const at::Tensor& dual) {
   typename Backend::Guard guard(dual.device());
   Prepared P = prepare(coefficients, tables, strides, interval, frac, dual.scalar_type(),
                        dual.device());
+  set_extents(P, extents);
   check_dual_shape(P, dual, "dual");
   P.channels = dual.size(1);
-  TORCH_CHECK(static_cast<int64_t>(extents.size()) == P.ndim, kName, ": ", extents.size(),
-              " extents for ", P.ndim, " dimensions");
-  std::vector<int64_t> shape(extents.begin(), extents.end());
-  shape.push_back(P.channels);
-  check_primal_shape(P, shape, P.channels, "primal");
-  set_extents(P, shape);
   const at::Tensor src = dual.contiguous();
-  at::Tensor primal = at::zeros(shape, dual.options());
+  at::Tensor primal = at::zeros(primal_shape(P, P.channels), dual.options());
   run_adjoint<Backend>(P, src, primal);
   return primal;
 }
 
 template <class Backend>
 void forward_inplace_op(at::TensorList coefficients, const OptTensorList& tables,
-                        at::IntArrayRef strides, const at::Tensor& interval,
-                        const at::Tensor& frac, const at::Tensor& primal, const at::Tensor& dual,
-                        bool accumulate) {
+                        at::IntArrayRef strides, at::IntArrayRef extents,
+                        const at::Tensor& interval, const at::Tensor& frac,
+                        const at::Tensor& primal, const at::Tensor& dual, bool accumulate) {
   typename Backend::Guard guard(primal.device());
   Prepared P = prepare(coefficients, tables, strides, interval, frac, primal.scalar_type(),
                        primal.device());
+  set_extents(P, extents);
   TORCH_CHECK(primal.dim() == P.ndim + 1, kName, ": primal has shape ", primal.sizes(),
               "; expected ", P.ndim, " extents and the channels");
   P.channels = primal.size(-1);
   check_primal_shape(P, primal.sizes(), P.channels, "primal");
-  set_extents(P, primal.sizes());
   check_values(dual, primal.scalar_type(), primal.device(), "dual");
   check_dual_shape(P, dual, "dual");
   TORCH_CHECK(dual.size(1) == P.channels, kName, ": dual has ", dual.size(1),
@@ -119,17 +113,17 @@ void forward_inplace_op(at::TensorList coefficients, const OptTensorList& tables
 
 template <class Backend>
 void adjoint_inplace_op(at::TensorList coefficients, const OptTensorList& tables,
-                        at::IntArrayRef strides, const at::Tensor& interval,
-                        const at::Tensor& frac, const at::Tensor& dual, const at::Tensor& primal,
-                        bool accumulate) {
+                        at::IntArrayRef strides, at::IntArrayRef extents,
+                        const at::Tensor& interval, const at::Tensor& frac,
+                        const at::Tensor& dual, const at::Tensor& primal, bool accumulate) {
   typename Backend::Guard guard(dual.device());
   Prepared P = prepare(coefficients, tables, strides, interval, frac, dual.scalar_type(),
                        dual.device());
+  set_extents(P, extents);
   check_dual_shape(P, dual, "dual");
   P.channels = dual.size(1);
   check_values(primal, dual.scalar_type(), dual.device(), "primal");
   check_primal_shape(P, primal.sizes(), P.channels, "primal");
-  set_extents(P, primal.sizes());
   check_no_overlap(primal, P, dual, "primal");
   const at::Tensor src = dual.contiguous();
   at::Tensor out = primal.is_contiguous() ? primal : primal.contiguous();

@@ -124,21 +124,34 @@ inline Prepared prepare(TensorList coefficients, const OptTensorList& tables,
   return P;
 }
 
-// Check the primal grid's shape: ndim extents >= 1, then the channels.
+// The bases' extents: one per dimension, each >= 1.
+inline void set_extents(Prepared& P, at::IntArrayRef extents) {
+  TORCH_CHECK(static_cast<int64_t>(extents.size()) == P.ndim, kName, ": ", extents.size(),
+              " extents for ", P.ndim, " dimensions");
+  for (int64_t d = 0; d < P.ndim; ++d)
+    TORCH_CHECK(extents[d] >= 1, kName, ": extent ", d, " is ", extents[d],
+                "; every extent must be >= 1");
+  P.extents.assign(extents.begin(), extents.end());
+}
+
+// The primal grid's shape: the extents, then the channels; at most 2^31 - 1
+// elements.
+inline std::vector<int64_t> primal_shape(const Prepared& P, int64_t channels) {
+  std::vector<int64_t> shape(P.extents);
+  shape.push_back(channels);
+  int64_t numel = 1;
+  for (int64_t s : shape) numel *= s;
+  TORCH_CHECK(numel <= std::numeric_limits<int32_t>::max(), kName, ": the primal has ", numel,
+              " elements; at most 2^31 - 1 are supported");
+  return shape;
+}
+
+// Check a primal against the extents and `channels`.
 inline void check_primal_shape(const Prepared& P, at::IntArrayRef shape, int64_t channels,
                                const char* what) {
-  TORCH_CHECK(static_cast<int64_t>(shape.size()) == P.ndim + 1, kName, ": ", what,
-              " has shape ", shape, "; expected ", P.ndim, " extents and the channels");
-  int64_t numel = channels;
-  for (int64_t d = 0; d < P.ndim; ++d) {
-    TORCH_CHECK(shape[d] >= 1, kName, ": ", what, " extent ", d, " is ", shape[d],
-                "; every extent must be >= 1");
-    numel *= shape[d];
-  }
-  TORCH_CHECK(shape[P.ndim] == channels, kName, ": ", what, " has ", shape[P.ndim],
-              " channels; expected ", channels);
-  TORCH_CHECK(numel <= std::numeric_limits<int32_t>::max(), kName, ": ", what, " has ",
-              numel, " elements; at most 2^31 - 1 are supported");
+  const std::vector<int64_t> want = primal_shape(P, channels);
+  TORCH_CHECK(shape.equals(want), kName, ": ", what, " has shape ", shape, "; expected ",
+              at::IntArrayRef(want), " (the bases' extents, then ", channels, " channels)");
 }
 
 inline void check_values(const at::Tensor& t, at::ScalarType dtype, at::Device device,
