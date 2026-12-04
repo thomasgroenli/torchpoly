@@ -265,8 +265,21 @@ continuity. The pressure, never observed, comes out at 20 %. It also
 compares against the truth's own best spline fit and checks `Jᵀr` against
 autograd in reverse and forward mode.
 
+`--basis compatible` gives the fields the mixed degrees of a discrete de
+Rham complex. The velocity is in the edge space (`u_x` quadratic along `x`,
+cubic along `y` and `z`) and the vorticity in the face space, so
+`ω − curl u` can vanish exactly. Each field is then its own group of
+torchpoly calls, at 5 % less per CG iteration. It cuts the residual of the
+vorticity and divergence rows at the solution threefold, but the errors
+move by only a few percent. The momentum residual of the unresolved scales
+is what limits them. A finer grid with fewer time cells does more:
+32³ × 6 instead of 24³ × 12 costs 1.2 times as much per CG iteration and
+brings the velocity error at 2000 particles to 6.9 % and the pressure error
+to 10 %, with either basis.
+
 ```sh
 python examples/navier_stokes.py --device cuda:0 --out navier_stokes
+python examples/navier_stokes.py --basis compatible --n 32 --nt 6
 ```
 
 ## Example: lid-driven cavity

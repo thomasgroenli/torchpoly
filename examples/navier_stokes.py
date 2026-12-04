@@ -88,6 +88,40 @@ heavily, so the fit follows the discretized equations rather than the
 floor. Finer grids lower both: 32^3 x 16 (--n 32 --nt 16, 2.4 times the
 points) cut the velocity error by about a quarter at lam = 1e3.
 
+The basis. With --basis compatible the fields take the spatial degrees of
+a discrete de Rham complex: u in the edge space (u_x quadratic along x and
+cubic along y and z, and so on), omega in the face space (omega_x cubic
+along x and quadratic along y and z), P cubic; all are cubic in time. The
+quadratic spans the cubic's derivatives on the same knots, so curl maps u's
+splines into omega's, and omega - curl u and div omega can vanish exactly,
+which no all-cubic state achieves. The state keeps its shape (periodic
+splines of either degree have n coefficients per side). Each field becomes
+its own group of torchpoly calls (7 per operator instead of 1), and a CG
+iteration still costs 5 % less. At 2000 particles the truth fit's objective
+halves (4.6e5 against 8.9e5), and at the solution the omega - curl u, div u
+and div omega rows fall from 5.6e4 to 1.8e4 of the objective. The momentum
+rows stay at 7.1e4, and the errors hardly move. The grid matters more. Time
+is over-resolved at 12 cells, and 32^3 x 6 cells cost 1.2 times as much per
+CG iteration as 24^3 x 12. They lower the momentum rows to about 2.4e4, the
+velocity error by 12 to 21 % and the pressure error by 20 to 50 %:
+
+    relative L2 error, %             particles:  250    500   1000   2000
+    u   24^3 x 12   cubic                        28.4   19.8   13.2    8.7
+                    compatible                   27.7   19.0   12.8    8.5
+        32^3 x 6    cubic                        24.9   16.7   11.0    6.9
+                    compatible                   23.9   15.9   10.7    6.9
+    p   24^3 x 12   cubic                        36.8   30.2   23.4   20.4
+                    compatible                   34.7   27.2   22.1   20.4
+        32^3 x 6    cubic                        29.6   19.7   13.4   10.3
+                    compatible                   28.7   19.1   13.7   10.1
+
+The vorticity moves by about a point at most between the bases. On the
+fine level the compatible basis takes more CG iterations at 24^3 x 12 (1234
+against 916) and about as many at 32^3 x 6 (1115 against 1099). The
+velocity-only fits lose on 32^3 x 6 (smoothness + continuity 25 % against
+20 % at 2000 particles): without the dynamics they need the time
+resolution.
+
 Gauss-Newton's gradient J^T r agrees with autograd through torchpoly to
 float32 rounding, in reverse mode (backward of forward is adjoint) and in
 forward mode (forward is its own tangent). The run takes 18 minutes on an
@@ -96,6 +130,7 @@ velocity-only fits, 5 for Navier-Stokes. torchpoly's calls take about 8
 times as long in float64 there.
 
     python examples/navier_stokes.py --device cuda:0 --out navier_stokes
+    python examples/navier_stokes.py --basis compatible --n 32 --nt 6
 """
 
 from __future__ import annotations
@@ -241,8 +276,30 @@ def rk4(S, uh, x, dt):
 
 
 # ---------------------------------------------------------------------------
-# The model: cubic B-splines in (x, y, z, t), rows, Gauss-Newton.
+# The model: B-splines in (x, y, z, t), rows, Gauss-Newton.
 # ---------------------------------------------------------------------------
+
+# The uniform quadratic on interval i in the local coordinate f, slot j the
+# basis function of coefficient i + j (as CUBIC): the cubic's derivatives span
+# it, d/dx S3 = S2 on the same knots.
+QUADRATIC = np.array([[1, -2, 1],
+                      [1, 2, -2],
+                      [0, 0, 1]], dtype=np.float64) / 2
+PIECES = {2: QUADRATIC, 3: CUBIC}
+
+
+def spatial_degrees(basis, F):
+    """Per field, the B-spline degrees along x, y and z. 'cubic': 3 throughout.
+    'compatible': u in the edge space (u_x quadratic along x and cubic along y
+    and z, ...), omega in the face space (omega_x cubic along x and quadratic
+    along y and z, ...), P cubic: curl maps u's splines into omega's, so
+    omega - curl u and div omega can vanish exactly."""
+    if basis == 'cubic':
+        return [(3, 3, 3)] * F
+    edge = [tuple(2 if d == i else 3 for d in range(3)) for i in range(3)]
+    face = [tuple(3 if d == i else 2 for d in range(3)) for i in range(3)]
+    return (edge + face + [(3, 3, 3)])[:F]
+
 
 class Op:
     """A tensor-product operator: per dimension, pieces (slots, powers) on a
@@ -260,21 +317,70 @@ class Op:
 
 
 class Splines:
-    """Cubic B-splines: periodic on [0, 2 pi)^3 (n cells and n coefficients
-    per dimension) and open uniform on [0, T] (nt cells, the knots continuing
-    3 cells past T: nt + 3 coefficients), on spacetime.knot_vectors."""
+    """B-splines: periodic on [0, 2 pi)^3 (n cells and n coefficients per
+    dimension, whatever the degree) and open uniform cubic on [0, T] (nt cells,
+    the knots continuing 3 cells past T: nt + 3 coefficients), on
+    spacetime.knot_vectors. basis sets each field's spatial degrees
+    (spatial_degrees); a run of fields with the same degrees is a group, and
+    each group is one torchpoly call per operator (all fields at once for
+    'cubic')."""
 
-    def __init__(self, n, nt, T, dev, dtype):
+    def __init__(self, n, nt, T, dev, dtype, basis='cubic'):
         self.n, self.nt, self.T, self.dev, self.dtype = n, nt, T, dev, dtype
+        self.basis = basis
         self.h, self.ht = 2 * math.pi / n, T / nt
         kx, kt = knot_vectors(n, nt, 2 * math.pi, T)
         self.knots = (kx, kx, kx, kt)
         self.extents = (n, n, n, nt + 3)
-        B, Bx, Bt = CUBIC, derivative(CUBIC, 1, self.h), derivative(CUBIC, 1, self.ht)
-        pieces = dict(v=[B, B, B, B], x=[Bx, B, B, B], y=[B, Bx, B, B], z=[B, B, Bx, B],
-                      t=[B, B, B, Bt])
-        self.ops = {k: Op(p, self.knots, dev, dtype) for k, p in pieces.items()}
-        assert tuple(b.extent for b in self.ops['v'].bases) == self.extents
+        self._ops = {}
+        if basis == 'cubic':                    # one set of operators for every field
+            self.ops = {o: self.op(o, (3, 3, 3)) for o in 'vxyzt'}
+
+    def op(self, o, deg):
+        """Operator o ('v', 'x', 'y', 'z' or 't', or a pair of them: their
+        product's pieces) on fields of spatial degrees deg."""
+        if (o, deg) not in self._ops:
+            if isinstance(o, tuple):
+                op = self.op(o[0], deg).times(self.op(o[1], deg))
+            else:
+                pieces = [PIECES[p] for p in deg] + [CUBIC]
+                d = 'xyzt'.find(o)
+                if d >= 0:
+                    pieces[d] = derivative(pieces[d], 1, self.h if d < 3 else self.ht)
+                op = Op(pieces, self.knots, self.dev, self.dtype)
+                assert tuple(b.extent for b in op.bases) == self.extents
+            self._ops[o, deg] = op
+        return self._ops[o, deg]
+
+    def groups(self, F):
+        """The fields 0 .. F - 1 in runs of equal spatial degrees: (slice, deg)."""
+        out = []
+        for f, deg in enumerate(spatial_degrees(self.basis, F)):
+            if out and out[-1][1] == deg:
+                out[-1] = (slice(out[-1][0].start, f + 1), deg)
+            else:
+                out.append((slice(f, f + 1), deg))
+        return out
+
+    def apply(self, o, iv, fr, c):
+        """Operator o of the splines c (extents, F, S) at encoded points: (m, F, S)."""
+        S = c.shape[-1]
+        out = [torchpoly.forward(self.op(o, deg).bases, iv, fr,
+                                 c[..., f, :].reshape(*self.extents, -1).contiguous())
+               .view(-1, f.stop - f.start, S) for f, deg in self.groups(c.shape[-2])]
+        return out[0] if len(out) == 1 else torch.cat(out, 1)
+
+    def adjoint_(self, o, iv, fr, dual, out):
+        """out += operator o's adjoint of dual (m, F, S); out (extents, F, S)
+        contiguous (a view of it is written in place)."""
+        F, S = out.shape[-2:]
+        for f, deg in self.groups(F):
+            d = dual[:, f].reshape(dual.shape[0], -1).contiguous()
+            bases = self.op(o, deg).bases
+            if f.stop - f.start == F:
+                torchpoly.adjoint_(bases, iv, fr, d, out.view(*self.extents, -1))
+            else:
+                out[..., f, :] += torchpoly.adjoint(bases, iv, fr, d).view(*self.extents, -1, S)
 
     def encode(self, x, t):
         """(interval, frac) of points x (m, 3) at times t (m,) in [0, T]; x
@@ -301,27 +407,35 @@ class Splines:
     def at(self, op, x, t, c):
         """Operator op of the splines c (extents, F, S) at points: (m, F, S)."""
         iv, fr = self.encode(x, t)
-        return torchpoly.forward(self.ops[op].bases, iv, fr, c.flatten(-2)).view(-1, *c.shape[-2:])
+        return self.apply(op, iv, fr, c)
 
-    def collocation(self, d, x):
-        """The 1D basis along dimension d at positions x: (m, extent), float64."""
-        basis = torchpoly.Basis(torch.tensor(CUBIC[None]), self.knots[d])
+    def collocation(self, d, x, p=3):
+        """The 1D basis of degree p along dimension d at positions x: (m,
+        extent), float64."""
+        basis = torchpoly.Basis(torch.tensor(PIECES[p][None]), self.knots[d])
         iv, fr = torchpoly.encode([basis], x.double().cpu()[:, None])
         return torchpoly.forward([basis], iv, fr, torch.eye(basis.extent, dtype=torch.float64))
 
     def prolong(self, c, coarse):
         """Coefficients on the coarse splines -> these splines (the same
-        function when the knots nest): per dimension, a matrix found by least
-        squares at sample points, applied by tensordot."""
+        function when the knots nest): per dimension and degree, a matrix found
+        by least squares at sample points, applied by tensordot."""
         rng = np.random.default_rng(0)
-        for d in range(4):
-            x = torch.tensor(rng.uniform(0, 2 * math.pi if d < 3 else self.T,
-                                         8 * self.extents[d]))
-            fine, crs = self.collocation(d, x), coarse.collocation(d, x)
-            R = torch.linalg.lstsq(fine, crs).solution
-            assert float((fine @ R - crs).abs().max()) < 1e-10, 'the knots do not nest'
-            c = torch.tensordot(R.to(self.dev, self.dtype), c, dims=([1], [d])).movedim(0, d)
-        return c
+        xs = [torch.tensor(rng.uniform(0, 2 * math.pi if d < 3 else self.T, 8 * self.extents[d]))
+              for d in range(4)]
+        R, out = {}, []
+        for f, deg in self.groups(c.shape[-2]):
+            g = c[..., f, :]
+            for d, p in enumerate(deg + (3,)):
+                if (d, p) not in R:
+                    fine, crs = self.collocation(d, xs[d], p), coarse.collocation(d, xs[d], p)
+                    R[d, p] = torch.linalg.lstsq(fine, crs).solution
+                    assert float((fine @ R[d, p] - crs).abs().max()) < 1e-10, \
+                        'the knots do not nest'
+                g = torch.tensordot(R[d, p].to(self.dev, self.dtype), g,
+                                    dims=([1], [d])).movedim(0, d)
+            out.append(g)
+        return torch.cat(out, -2)
 
 
 class Block:
@@ -334,9 +448,7 @@ class Block:
         self.chunk = chunk
 
     def features(self, c):
-        flat = c.flatten(-2)
-        return {o: torchpoly.forward(self.sp.ops[o].bases, self.iv, self.fr, flat)
-                .view(-1, *c.shape[-2:]) for o in self.ops}
+        return {o: self.sp.apply(o, self.iv, self.fr, c) for o in self.ops}
 
     def rows(self, c):
         return self.fn(self.features(c), self.aux)
@@ -352,22 +464,19 @@ class Block:
         return torch.func.jvp(lambda F: self.fn(F, self.aux), (self.F,), (self.features(v),))[1]
 
     def vjp_(self, w, out):
-        """out += J^T w = sum_o Phi_o^T (fn'(F)^T w)_o."""
+        """out += J^T w = sum_o Phi_o^T (fn'(F)^T w)_o; out contiguous (a view
+        of it is written in place)."""
         g, = self._vjp(w)
-        flat = out.flatten(-2)
         for o, d in g.items():
-            torchpoly.adjoint_(self.sp.ops[o].bases, self.iv, self.fr, d.flatten(1).contiguous(),
-                               flat)
+            self.sp.adjoint_(o, self.iv, self.fr, d, out)
 
     def diag_(self, out):
         """out += diag(J^T J), exact: per point, fn's Jacobian columns k_o for
         each operator on a field give K[a, b] = k_a . k_b, scattered by the
-        adjoint of the product of a's and b's pieces."""
+        adjoint of the product of a's and b's pieces (the field's own)."""
         F_, S = out.shape[-2:]
-        flat = out.flatten(-2)
         ops = list(self.ops)
         pairs = [(a, b) for i, a in enumerate(ops) for b in ops[i:]]
-        prods = {(a, b): self.sp.ops[a].times(self.sp.ops[b]) for a, b in pairs}
         for s0 in range(0, self.iv.shape[0], self.chunk):
             s = slice(s0, min(self.iv.shape[0], s0 + self.chunk))
             Fc = {o: f[s] for o, f in self.F.items()}
@@ -386,7 +495,7 @@ class Block:
                     K[(a, b)][:, f] = k if a == b else 2 * k
             for pq, k in K.items():
                 if bool(k.any()):
-                    torchpoly.adjoint_(prods[pq].bases, self.iv[s], self.fr[s], k.flatten(1), flat)
+                    self.sp.adjoint_(pq, self.iv[s], self.fr[s], k, out)
 
 
 class Problem:
@@ -407,7 +516,7 @@ class Problem:
     def linearize(self, c):
         """The objective, its gradient, and the blocks linearized at c."""
         dims = tuple(range(c.dim() - 1))
-        obj, g = 0.5 * self.eps * c.square().sum(dims), self.eps * c
+        obj, g = 0.5 * self.eps * c.square().sum(dims), self.eps * c.contiguous()
         for b in self.blocks:
             r = b.linearize(c)
             obj = obj + 0.5 * r.square().sum(tuple(range(r.dim() - 1)))
@@ -415,7 +524,7 @@ class Problem:
         return obj, g
 
     def normal(self, v):
-        out = self.eps * v
+        out = self.eps * v.contiguous()
         for b in self.blocks:
             b.vjp_(b.jvp(v), out)
         return out
@@ -584,13 +693,13 @@ def quadrature(sp, ops, fn):
     return Block(sp, iv, fr, ops, fn, dict(sw=sw))
 
 
-def solve(case, levels, F, S, rows, log, **gn):
+def solve(case, levels, F, S, rows, log, basis='cubic', **gn):
     """Coarse to fine: Gauss-Newton on each level from the previous level's
     solution, refined. rows(sp) gives the non-data block on a level; gn goes
     to Problem.gauss_newton."""
     c, prev, out = None, None, []
     for n, nt in levels:
-        sp = Splines(n, nt, case.T, case.dev, case.dtype)
+        sp = Splines(n, nt, case.T, case.dev, case.dtype, basis)
         prob = Problem(sp, [case.data_block(sp, S), rows(sp)], F, S)
         c = sp.zeros(F, S) if prev is None else sp.prolong(c, prev)
         sync(case.dev)
@@ -609,16 +718,21 @@ def best_fit(case, sp):
     """The truth's best fit in the spline space: u, omega and P by least
     squares at the grid points at every observation time. The points are a
     tensor-product grid, so the least-squares solution is too: the 1D
-    pseudo-inverses applied along each dimension."""
+    pseudo-inverses applied along each dimension, at each field's degrees."""
     snaps = case.truth['snapshots']
     times = sorted(snaps)
     N = case.truth['N']
     c = torch.stack([snaps[t] for t in times], -1).permute(1, 2, 3, 4, 0).double()
-    for d in range(4):
-        x = (torch.arange(N) * (2 * math.pi / N) if d < 3 else torch.tensor(times)).double()
-        pinv = torch.linalg.pinv(sp.collocation(d, x)).to(case.dev)
-        c = torch.tensordot(pinv, c, dims=([1], [d])).movedim(0, d)
-    return c.to(case.dtype)[..., None]
+    pinv, out = {}, []
+    for f, deg in sp.groups(c.shape[-1]):
+        g = c[..., f]
+        for d, p in enumerate(deg + (3,)):
+            if (d, p) not in pinv:
+                x = (torch.arange(N) * (2 * math.pi / N) if d < 3 else torch.tensor(times)).double()
+                pinv[d, p] = torch.linalg.pinv(sp.collocation(d, x, p)).to(case.dev)
+            g = torch.tensordot(pinv[d, p], g, dims=([1], [d])).movedim(0, d)
+        out.append(g)
+    return torch.cat(out, -1).to(case.dtype)[..., None]
 
 
 def derivative_check(level, seed=0):
@@ -651,6 +765,8 @@ def main():
     ap.add_argument('--n', type=int, default=24, help='cells per side (even; the first '
                     'level has half)')
     ap.add_argument('--nt', type=int, default=12, help='cells in time (even)')
+    ap.add_argument('--basis', choices=('cubic', 'compatible'), default='cubic',
+                    help="the fields' spatial B-spline degrees (spatial_degrees)")
     ap.add_argument('--particles', type=int, nargs='+', default=[250, 500, 1000, 2000],
                     help='scenarios: the first M particles of one set')
     ap.add_argument('--lam', type=float, default=1e4, help='physics weight')
@@ -677,7 +793,7 @@ def main():
                   truth=dict(energy=[e0, e1], seconds=tr['seconds']))
 
     # --- The floor: the truth's best fit -----------------------------------
-    sp = Splines(*levels[-1], case.T, dev, dtype)
+    sp = Splines(*levels[-1], case.T, dev, dtype, args.basis)
     sync(dev)
     tic = time.perf_counter()
     c_best = best_fit(case, sp)
@@ -698,7 +814,7 @@ def main():
         tic = time.perf_counter()
         lv = solve(case, levels, 3, S,           # linear: stop at a 1 % gain per step
                    lambda sp: quadrature(sp, 'xyzt', smoothness(alpha, gamma * alpha)), log,
-                   rtol=1e-2)
+                   basis=args.basis, rtol=1e-2)
         seconds = time.perf_counter() - tic
         err = case.errors(lv[-1]['sp'], lv[-1]['c'])
         chi2 = case.chi2(lv[-1]['prob'].blocks[0], lv[-1]['c'])
@@ -726,7 +842,8 @@ def main():
     sync(dev)
     tic = time.perf_counter()
     lv = solve(case, levels, 7, S,
-               lambda sp: quadrature(sp, 'vxyzt', navier_stokes(case.nu, args.lam)), log)
+               lambda sp: quadrature(sp, 'vxyzt', navier_stokes(case.nu, args.lam)), log,
+               basis=args.basis)
     seconds = time.perf_counter() - tic
     sp, prob, c = lv[-1]['sp'], lv[-1]['prob'], lv[-1]['c']
     err = case.errors(sp, c)
