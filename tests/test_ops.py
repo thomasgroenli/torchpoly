@@ -262,6 +262,211 @@ class Randomized(unittest.TestCase):
             torch.set_num_threads(threads)
 
 
+class Shapes(unittest.TestCase):
+    """Any number of sample (covariant) dims, interval and frac (*samples,
+    ndim) and the dual (*samples, *channels), and of channel (contravariant)
+    dims, the primal (*extents, *channels): the same as the flattened call."""
+
+    SAMPLES, CHANNELS = (3, 4, 5), (2, 3)
+
+    def setUp(self):
+        self.rng = np.random.default_rng(21)
+
+    def problem(self, dev, dtype=torch.float64, ndim=2, mask=0.1):
+        """A flat problem, (60, ndim) samples and 6 channels, and the same
+        one with the samples (3, 4, 5) and the channels (2, 3)."""
+        bases, iv, fr, p, d, ext = random_problem(self.rng, ndim, 60, 6, dtype=dtype,
+                                                  device=dev, mask=mask)
+        S, C = self.SAMPLES, self.CHANNELS
+        shaped = (iv.view(*S, ndim), fr.view(*S, ndim), p.view(*ext, *C), d.view(*S, *C))
+        return (bases, iv, fr, p, d, ext), shaped
+
+    def test_against_flat(self):
+        """The flattened call (the same kernel on the same memory): bitwise
+        for the forward, to rounding for the adjoint (on CUDA its atomic
+        additions may land in another order); and the oracle on the shaped
+        arguments."""
+        for dev, dtype in itertools.product(devices(), DTYPES):
+            (bases, iv, fr, p, d, ext), (ivs, frs, ps, ds) = self.problem(dev, dtype)
+            S, C = self.SAMPLES, self.CHANNELS
+            got = torchpoly.forward(bases, ivs, frs, ps)
+            self.assertEqual(tuple(got.shape), (*S, *C))
+            self.assertTrue(torch.equal(got.reshape(60, 6), torchpoly.forward(bases, iv, fr, p)))
+            got = torchpoly.adjoint(bases, ivs, frs, ds)
+            self.assertEqual(tuple(got.shape), (*ext, *C))
+            self.assertLess(rel_err(got.reshape(*ext, 6),
+                                    torchpoly.adjoint(bases, iv, fr, d).cpu().numpy()), tol(dtype))
+            for accumulate in (True, False):
+                out, flat = ds.clone(), d.clone()
+                torchpoly.forward_(bases, ivs, frs, ps, out, accumulate=accumulate)
+                torchpoly.forward_(bases, iv, fr, p, flat, accumulate=accumulate)
+                self.assertTrue(torch.equal(out.reshape(60, 6), flat))
+                out, flat = ps.clone(), p.clone()
+                torchpoly.adjoint_(bases, ivs, frs, ds, out, accumulate=accumulate)
+                torchpoly.adjoint_(bases, iv, fr, d, flat, accumulate=accumulate)
+                self.assertLess(rel_err(out.reshape(*ext, 6), flat.cpu().numpy()), tol(dtype))
+            check(self, bases, ivs, frs, ps, ds, ext, msg=f'{dev} {dtype} shaped')
+
+    def test_no_dims(self):
+        """No channel dims (a scalar field), one sample (no sample dims), and
+        both: a 0-dim value."""
+        for dev in devices():
+            (bases, iv, fr, p, d, ext), _ = self.problem(dev, mask=0)
+            want = torchpoly.forward(bases, iv, fr, p)
+            got = torchpoly.forward(bases, iv, fr, p[..., 0])
+            self.assertEqual(tuple(got.shape), (60,))
+            self.assertTrue(torch.equal(got, want[:, 0]))
+            got = torchpoly.forward(bases, iv[7], fr[7], p)
+            self.assertEqual(tuple(got.shape), (6,))
+            self.assertTrue(torch.equal(got, want[7]))
+            got = torchpoly.forward(bases, iv[7], fr[7], p[..., 0])
+            self.assertEqual(got.shape, ())
+            self.assertTrue(torch.equal(got, want[7, 0]))
+            want = torchpoly.adjoint(bases, iv[7:8], fr[7:8], d[7:8])
+            got = torchpoly.adjoint(bases, iv[7], fr[7], d[7])
+            self.assertLess(rel_err(got, want.cpu().numpy()), 1e-14)
+            got = torchpoly.adjoint(bases, iv, fr, d[:, 0])
+            self.assertEqual(tuple(got.shape), tuple(ext))
+            self.assertLess(rel_err(got, torchpoly.adjoint(bases, iv, fr, d)[..., 0]
+                                    .cpu().numpy()), 1e-14)
+            out = torch.zeros(ext, dtype=d.dtype, device=dev)
+            torchpoly.adjoint_(bases, iv, fr, d[:, 0], out)
+            self.assertLess(rel_err(out, got.cpu().numpy()), 1e-14)
+
+    def test_noncontiguous_outputs(self):
+        """In-place writes into non-contiguous multi-dim outputs: permuted
+        channels, and a slice of the channels, accumulating onto what they
+        hold, against the functional operators."""
+        for dev in devices():
+            (bases, iv, fr, p, d, ext), (ivs, frs, ps, ds) = self.problem(dev)
+            S, C = self.SAMPLES, self.CHANNELS
+            fwd, adj = torchpoly.forward(bases, ivs, frs, ps), torchpoly.adjoint(bases, ivs, frs, ds)
+            out = torch.randn(*S, *C[::-1], dtype=d.dtype, device=dev).transpose(-1, -2)
+            self.assertFalse(out.is_contiguous())
+            before = out.clone()
+            torchpoly.forward_(bases, ivs, frs, ps, out)
+            self.assertLess(rel_err(out, (before + fwd).cpu().numpy()), 1e-14)
+            out = torch.randn(*ext, *C[::-1], dtype=d.dtype, device=dev).transpose(-1, -2)
+            before = out.clone()
+            torchpoly.adjoint_(bases, ivs, frs, ds, out)
+            self.assertLess(rel_err(out, (before + adj).cpu().numpy()), 1e-14)
+            out = torch.zeros(*ext, *C, dtype=d.dtype, device=dev)
+            torchpoly.adjoint_(bases, ivs, frs, ds[..., 1, :], out[..., 1, :])
+            self.assertTrue(torch.equal(out[..., 0, :], torch.zeros_like(out[..., 0, :])))
+            self.assertLess(rel_err(out[..., 1, :], adj[..., 1, :].cpu().numpy()), 1e-14)
+
+    def test_normal_noncontiguous(self):
+        """The normal operator as the examples write it, out = eps v, then
+        out += A^T A v in place: a v with permuted channels makes out
+        non-contiguous, and the result must not depend on it."""
+        for dev in devices():
+            (bases, iv, fr, p, d, ext), (ivs, frs, ps, ds) = self.problem(dev)
+            S, C = self.SAMPLES, self.CHANNELS
+
+            def normal(v):
+                out = 1e-6 * v
+                torchpoly.adjoint_(bases, ivs, frs, torchpoly.forward(bases, ivs, frs, v), out)
+                return out
+
+            v = torch.randn(*ext, *C[::-1], dtype=p.dtype, device=dev).transpose(-1, -2)
+            self.assertFalse((1e-6 * v).is_contiguous())
+            want = normal(v.contiguous())
+            self.assertLess(rel_err(normal(v), want.cpu().numpy()), 1e-14)
+            self.assertGreater(float(want.norm()), 1e3 * 1e-6 * float(v.norm()))
+
+    def test_errors(self):
+        for dev in devices():
+            (bases, iv, fr, p, d, ext), (ivs, frs, ps, ds) = self.problem(dev)
+            S, C = self.SAMPLES, self.CHANNELS
+            F, A = torchpoly.forward, torchpoly.adjoint
+            for call, msg in (
+                    (lambda: A(bases, ivs, frs, d), 'samples'),            # flat dual
+                    (lambda: A(bases, ivs, frs, ds[1:]), 'samples'),
+                    (lambda: F(bases, ivs, fr, ps), 'frac'),               # frac's shape
+                    (lambda: F(bases, ivs[..., :1], frs[..., :1], ps), 'interval'),
+                    (lambda: torchpoly.forward_(bases, ivs, frs, ps, ds.transpose(-1, -2)
+                                                .contiguous()), 'dual'),
+                    (lambda: torchpoly.forward_(bases, ivs, frs, ps, d), 'dual'),
+                    (lambda: torchpoly.adjoint_(bases, ivs, frs, ds, p), 'primal'),
+                    (lambda: torchpoly.adjoint_(bases, ivs, frs, ds[..., :1, :],
+                                                ps.clone()), 'primal')):
+                with self.assertRaisesRegex(RuntimeError, msg):
+                    call()
+
+    def test_encode(self):
+        kv = torchpoly.KnotVector(np.arange(9.0))
+        x = torch.tensor(self.rng.uniform(-20, 20, (3, 4, 2)))
+        iv, fr = torchpoly.encode([kv, kv], x)
+        self.assertEqual((tuple(iv.shape), tuple(fr.shape)), ((3, 4, 2), (3, 4, 2)))
+        ivf, frf = torchpoly.encode([kv, kv], x.reshape(-1, 2))
+        self.assertTrue(torch.equal(iv.reshape(-1, 2), ivf) and torch.equal(fr.reshape(-1, 2), frf))
+        iv1, fr1 = torchpoly.encode([kv, kv], x[1, 2])
+        self.assertTrue(torch.equal(iv1, iv[1, 2]) and torch.equal(fr1, fr[1, 2]))
+        with self.assertRaises(ValueError):
+            torchpoly.encode([kv, kv], x[..., :1])
+
+    def test_autograd_and_vmap(self):
+        """gradcheck, vmap over the operand and jacrev on the shaped
+        operators, against the flattened ones."""
+        for dev in devices():
+            (bases, iv, fr, p, d, ext), (ivs, frs, ps, ds) = self.problem(dev)
+            f = lambda x: torchpoly.forward(bases, ivs, frs, x)       # noqa: E731
+            a = lambda x: torchpoly.adjoint(bases, ivs, frs, x)       # noqa: E731
+            for fn, x in ((f, ps), (a, ds)):
+                x = x.clone().requires_grad_(True)
+                self.assertTrue(torch.autograd.gradcheck(fn, (x,), check_forward_ad=True))
+                xs = torch.randn(4, *x.shape, dtype=x.dtype, device=dev)
+                loop = torch.stack([fn(v) for v in xs])
+                self.assertLess(rel_err(torch.vmap(fn)(xs), loop.cpu().numpy()), 1e-14)
+                self.assertLess(rel_err(torch.vmap(fn, in_dims=2, out_dims=1)(xs.movedim(0, 2)),
+                                        loop.movedim(0, 1).cpu().numpy()), 1e-14)
+            J = torch.func.jacrev(f)(ps)                     # (*S, *C, *ext, *C)
+            Jflat = torch.func.jacrev(lambda x: torchpoly.forward(bases, iv, fr, x))(p)
+            self.assertLess(rel_err(J.reshape(Jflat.shape), Jflat.cpu().numpy()), 1e-14)
+
+    def test_opcheck_and_compile(self):
+        for dev in devices():
+            (bases, iv, fr, p, d, ext), (ivs, frs, ps, ds) = self.problem(dev)
+            fixed = ([b.coefficients for b in bases], [b.table for b in bases],
+                     [b.stride for b in bases], ext, ivs, frs)
+            ops = torch.ops.torchpoly
+            torch.library.opcheck(ops.forward.default, (*fixed, ps.clone().requires_grad_(True)))
+            torch.library.opcheck(ops.adjoint.default, (*fixed, ds.clone().requires_grad_(True)))
+            torch.library.opcheck(ops.forward_.default, (*fixed, ps, ds.clone(), True))
+            torch.library.opcheck(ops.adjoint_.default, (*fixed, ds, ps.clone(), False))
+
+            def normal(x):
+                return torchpoly.adjoint(bases, ivs, frs, torchpoly.forward(bases, ivs, frs, x) - ds)
+
+            torch._dynamo.reset()
+            got = torch.compile(normal, fullgraph=True)(ps)
+            self.assertLess(rel_err(got, normal(ps).cpu().numpy()), 1e-12)
+
+    def test_cuda_graph(self):
+        """Shaped samples capture into a CUDA graph after a warm-up call: the
+        sample-order cache keys on the caller's tensors, not on the
+        per-call flattened views (a miss would measure, and copy to the host,
+        inside the capture)."""
+        cuda = [d for d in devices() if d != 'cpu']
+        if not cuda:
+            self.skipTest('no CUDA device')
+        dev = torch.device(cuda[0])
+        with torch.cuda.device(dev):
+            bases, iv, fr, p, d, ext = random_problem(self.rng, 3, 3000, 6, device=dev,
+                                                      sort=True, span=4.0, mask=0)
+            ivs, frs = iv.view(30, 100, 3), fr.view(30, 100, 3)
+            ps, ds = p.view(*ext, 2, 3), d.view(30, 100, 2, 3)
+            want = torchpoly.adjoint(bases, ivs, frs, ds)       # warm-up: order measured
+            out = torch.zeros_like(want)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                torchpoly.adjoint_(bases, ivs, frs, ds, out, accumulate=False)
+            out.fill_(7)
+            graph.replay()
+            torch.cuda.synchronize(dev)
+            self.assertTrue(bool((out - want).abs().max() <= 1e-5 * want.abs().max()))
+
+
 class OrderStats(unittest.TestCase):
     """The adjoint's order statistics against a host count."""
 
@@ -360,11 +565,11 @@ class Validation(unittest.TestCase):
         self.expect(torchpoly.forward_, bases, iv, fr, p, torch.zeros(1, 3).expand(10, 3))
 
     def test_primal_against_extents(self):
-        """A primal of another shape than the bases' extents is refused by
+        """A primal that does not start with the bases' extents is refused by
         the forward and both in-place operators; the adjoint's has them."""
         bases, iv, fr, p, d, ext = self.args
         self.assertEqual(tuple(torchpoly.adjoint(bases, iv, fr, d).shape), (*ext, 3))
-        for shape in ((ext[1], ext[0], 3), (ext[0] + 1, ext[1], 3), (*ext, 1, 3)):
+        for shape in ((ext[1], ext[0], 3), (ext[0] + 1, ext[1], 3), (ext[0],)):
             q = torch.zeros(shape)
             with self.assertRaisesRegex(RuntimeError, 'extents', msg=shape):
                 torchpoly.forward(bases, iv, fr, q)

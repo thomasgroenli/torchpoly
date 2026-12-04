@@ -26,20 +26,33 @@ import torch, torchpoly
 # polynomial coefficients; here periodic, n = 64 intervals and coefficients.
 kv = torchpoly.KnotVector(torch.linspace(0, 1, 65))
 cubic = torchpoly.Basis(coefficients, kv)             # stride 1, identity table
-interval, frac = torchpoly.encode([cubic] * 3, x.double())   # x: (n, 3) positions
+interval, frac = torchpoly.encode([cubic] * 3, x.double())   # x: (*samples, 3) positions
 frac = frac.float()
 
-dual = torchpoly.forward([cubic] * 3, interval, frac, primal)        # (n, channels)
-grid = torchpoly.adjoint([cubic] * 3, interval, frac, dual)          # (64, 64, 64, channels)
+dual = torchpoly.forward([cubic] * 3, interval, frac, primal)        # (*samples, *channels)
+grid = torchpoly.adjoint([cubic] * 3, interval, frac, dual)          # (64, 64, 64, *channels)
 
 # In place, accumulating (or overwriting with accumulate=False):
 torchpoly.forward_([cubic] * 3, interval, frac, primal, dual)        # dual   += A primal
 torchpoly.adjoint_([cubic] * 3, interval, frac, dual, grid)          # primal += Aᵀ dual
 ```
 
-`primal` has shape `(*extents, channels)`, the bases' extents, dimension 0
-slowest. Every floating tensor of a call (coefficients, `frac`, primal,
-dual) shares one dtype, float32 or float64; `interval` is int32.
+Shapes, the samples' (covariant) and the channels' (contravariant) each
+any number of dimensions, none included:
+
+| | |
+|---|---|
+| `interval`, `frac` | `(*samples, ndim)` |
+| `primal` | `(*extents, *channels)`: the bases' extents, dimension 0 slowest |
+| `dual` | `(*samples, *channels)` |
+
+Every channel is transformed alike, so fields and scenarios, say `(F, S)`,
+go in as they are, without folding them into one dimension. The in-place
+operators write the tensor they are given, contiguous or not (a
+non-contiguous one through a copy), so pass the tensor itself: a `reshape`
+of it may be a copy, and what is written to it is then lost. Every floating
+tensor of a call (coefficients, `frac`, primal, dual) shares one dtype,
+float32 or float64; `interval` is int32.
 
 ## The operator
 
@@ -138,7 +151,7 @@ Autograd covers `primal` and `dual` in both modes: `backward` and
 `torch.autograd.grad` (also double backward), `torch.autograd.forward_ad`,
 and the `torch.func` transforms `grad`, `vjp`, `jvp`, `vmap`, `jacrev`,
 `jacfwd` and `hessian`, nested. Under `vmap` a batched `primal` or `dual`
-folds into the channels, one call for the whole batch; a batched
+becomes a last channel dimension, one call for the whole batch; a batched
 `interval`, `frac` or coefficient runs one call per batch element.
 Derivatives in the coefficients or in `frac` are not implemented: a call
 that would need one (a gradient, or a forward-mode tangent on them) raises

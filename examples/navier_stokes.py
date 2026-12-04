@@ -363,24 +363,19 @@ class Splines:
         return out
 
     def apply(self, o, iv, fr, c):
-        """Operator o of the splines c (extents, F, S) at encoded points: (m, F, S)."""
-        S = c.shape[-1]
-        out = [torchpoly.forward(self.op(o, deg).bases, iv, fr,
-                                 c[..., f, :].reshape(*self.extents, -1).contiguous())
-               .view(-1, f.stop - f.start, S) for f, deg in self.groups(c.shape[-2])]
-        return out[0] if len(out) == 1 else torch.cat(out, 1)
+        """Operator o of the splines c (extents, F, S) at encoded points: (m, F, S).
+        torchpoly takes the (F, S) channels as they are."""
+        out = [torchpoly.forward(self.op(o, deg).bases, iv, fr, c[..., f, :])
+               for f, deg in self.groups(c.shape[-2])]
+        return out[0] if len(out) == 1 else torch.cat(out, -2)
 
     def adjoint_(self, o, iv, fr, dual, out):
-        """out += operator o's adjoint of dual (m, F, S); out (extents, F, S)
-        contiguous (a view of it is written in place)."""
-        F, S = out.shape[-2:]
-        for f, deg in self.groups(F):
-            d = dual[:, f].reshape(dual.shape[0], -1).contiguous()
-            bases = self.op(o, deg).bases
-            if f.stop - f.start == F:
-                torchpoly.adjoint_(bases, iv, fr, d, out.view(*self.extents, -1))
-            else:
-                out[..., f, :] += torchpoly.adjoint(bases, iv, fr, d).view(*self.extents, -1, S)
+        """out += operator o's adjoint of dual (m, F, S); out (extents, F, S),
+        written in place group by group. A group of some of the fields is a
+        non-contiguous slice of out, which torchpoly writes through a copy;
+        keep out itself contiguous so a whole group is written directly."""
+        for f, deg in self.groups(out.shape[-2]):
+            torchpoly.adjoint_(self.op(o, deg).bases, iv, fr, dual[:, f], out[..., f, :])
 
     def encode(self, x, t):
         """(interval, frac) of points x (m, 3) at times t (m,) in [0, T]; x
@@ -464,8 +459,7 @@ class Block:
         return torch.func.jvp(lambda F: self.fn(F, self.aux), (self.F,), (self.features(v),))[1]
 
     def vjp_(self, w, out):
-        """out += J^T w = sum_o Phi_o^T (fn'(F)^T w)_o; out contiguous (a view
-        of it is written in place)."""
+        """out += J^T w = sum_o Phi_o^T (fn'(F)^T w)_o, in place."""
         g, = self._vjp(w)
         for o, d in g.items():
             self.sp.adjoint_(o, self.iv, self.fr, d, out)
@@ -514,7 +508,9 @@ class Problem:
         return obj
 
     def linearize(self, c):
-        """The objective, its gradient, and the blocks linearized at c."""
+        """The objective, its gradient, and the blocks linearized at c. The
+        accumulators (here and in normal) are made contiguous: torchpoly writes
+        a non-contiguous one correctly, but through a copy per call."""
         dims = tuple(range(c.dim() - 1))
         obj, g = 0.5 * self.eps * c.square().sum(dims), self.eps * c.contiguous()
         for b in self.blocks:

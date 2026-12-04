@@ -155,52 +155,59 @@ def encode(bases: Sequence[Basis | KnotVector],
            x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """World positions to ``(interval, frac)``: per dimension, the position
     located in that basis's knot vector (:meth:`KnotVector.encode`, on
-    tensors). ``x`` is ``(n, ndim)``; ``bases`` has a :class:`Basis` or a
+    tensors). ``x`` is ``(*samples, ndim)``, the samples' shape any number of
+    dims (none for one sample); ``bases`` has a :class:`Basis` or a
     :class:`KnotVector` per dimension.
 
-    Returns the int32 intervals, in ``[0, n_intervals)``, and the fractions
-    in ``[0, 1]``, in ``x``'s dtype (the knots are rounded to it): encode in
-    float64 and cast ``frac`` for float32 operators to keep the fraction
-    exact far from the origin. A NaN position, or ±∞ on a periodic knot
+    Returns the int32 intervals, in ``[0, n_intervals)``, and the fractions,
+    in ``[0, 1]``, both ``(*samples, ndim)``; the fractions in ``x``'s dtype
+    (the knots are rounded to it): encode in float64 and cast ``frac`` for
+    float32 operators to keep the fraction exact far from the origin. A NaN position, or ±∞ on a periodic knot
     vector, gives interval 0 and a NaN fraction, which masks the sample."""
     if isinstance(bases, (Basis, KnotVector)):
         bases = [bases]
     if not isinstance(x, torch.Tensor) or not x.is_floating_point():
         raise TypeError(f'encode: x must be a floating tensor, got '
                         f'{getattr(x, "dtype", type(x).__name__)}')
-    if x.dim() != 2 or x.shape[1] != len(bases):
-        raise ValueError(f'encode: x has shape {tuple(x.shape)}; expected (n, {len(bases)})')
+    if x.dim() < 1 or x.shape[-1] != len(bases):
+        raise ValueError(f'encode: x has shape {tuple(x.shape)}; expected (*samples, '
+                         f'{len(bases)})')
     intervals, fracs = [], []
     for d, b in enumerate(bases):
         kv = b.knots if isinstance(b, Basis) else b
         if not isinstance(kv, KnotVector):
             raise TypeError(f'encode: expected a Basis or KnotVector per dimension, got '
                             f'{type(b).__name__}')
-        i, f = kv.encode_tensor(x[:, d])
+        i, f = kv.encode_tensor(x[..., d])
         intervals.append(i)
         fracs.append(f)
-    return torch.stack(intervals, 1).to(torch.int32), torch.stack(fracs, 1)
+    return torch.stack(intervals, -1).to(torch.int32), torch.stack(fracs, -1)
 
 
 def forward(bases: Sequence[Basis], interval: torch.Tensor, frac: torch.Tensor,
             primal: torch.Tensor) -> torch.Tensor:
-    """``dual = A(x) primal``: the values at the samples, ``(n, channels)``.
+    """``dual = A(x) primal``: the values at the samples, ``(*samples,
+    *channels)``.
 
     ``bases`` has one :class:`Basis` per dimension; ``interval`` (int32) and
-    ``frac`` are ``(n, ndim)``, as :func:`encode` gives them (any interval
-    index works: ``I`` and ``I + n`` are the same interval); ``primal`` is
-    ``(*extents, channels)`` with the bases' extents. A masked sample (a NaN
-    fraction in any dimension) gets a zero row. Differentiable with respect
-    to ``primal``."""
+    ``frac`` are ``(*samples, ndim)``, as :func:`encode` gives them (any
+    interval index works: ``I`` and ``I + n`` are the same interval);
+    ``primal`` is ``(*extents, *channels)`` with the bases' extents. The
+    samples' shape (covariant) and the channels' shape (contravariant) are
+    each any number of dims, none included; every channel is transformed
+    alike. A masked sample (a NaN fraction in any dimension) gets zeros.
+    Differentiable with respect to ``primal``."""
     c, t, s, e = _unpack(bases)
     return _ops.forward(c, t, s, e, interval, frac, primal)
 
 
 def adjoint(bases: Sequence[Basis], interval: torch.Tensor, frac: torch.Tensor,
             dual: torch.Tensor) -> torch.Tensor:
-    """``primal = A(x)^T dual``: a new ``(*extents, channels)`` grid, with the
-    bases' extents. Masked samples contribute nothing. Differentiable with
-    respect to ``dual``."""
+    """``primal = A(x)^T dual``: a new ``(*extents, *channels)`` grid, with
+    the bases' extents, from ``dual`` of shape ``(*samples, *channels)``
+    (``interval`` and ``frac`` are ``(*samples, ndim)``; see :func:`forward`).
+    Masked samples contribute nothing. Differentiable with respect to
+    ``dual``."""
     c, t, s, e = _unpack(bases)
     return _ops.adjoint(c, t, s, e, interval, frac, dual)
 
@@ -208,8 +215,12 @@ def adjoint(bases: Sequence[Basis], interval: torch.Tensor, frac: torch.Tensor,
 def forward_(bases: Sequence[Basis], interval: torch.Tensor, frac: torch.Tensor,
              primal: torch.Tensor, dual: torch.Tensor, *, accumulate: bool = True) -> None:
     """In place: ``dual += A(x) primal``, or with ``accumulate=False``
-    ``dual = A(x) primal``. Nothing is written for a masked sample, so its
-    row keeps what it held in either mode. Not differentiable."""
+    ``dual = A(x) primal``; ``dual`` is ``(*samples, *channels)``, the
+    channels' shape the primal's (see :func:`forward`). Nothing is written
+    for a masked sample, so it keeps what it held in either mode. ``dual``
+    may be any strided tensor without internal overlap (a non-contiguous one
+    is written through a contiguous copy); pass the tensor to write itself,
+    not a ``reshape`` of it, which may be a copy. Not differentiable."""
     c, t, s, e = _unpack(bases)
     _ops.forward_(c, t, s, e, interval, frac, primal, dual, accumulate)
 
@@ -218,7 +229,10 @@ def adjoint_(bases: Sequence[Basis], interval: torch.Tensor, frac: torch.Tensor,
              dual: torch.Tensor, primal: torch.Tensor, *, accumulate: bool = True) -> None:
     """In place: ``primal += A(x)^T dual``, or with ``accumulate=False``
     ``primal = A(x)^T dual`` (the grid is cleared first). ``primal`` is
-    ``(*extents, channels)`` with the bases' extents. Not differentiable."""
+    ``(*extents, *channels)`` with the bases' extents and the channels' shape
+    of ``dual`` (see :func:`adjoint`). As for :func:`forward_`, it may be
+    non-contiguous, and should be the tensor itself, not a ``reshape`` of
+    it. Not differentiable."""
     c, t, s, e = _unpack(bases)
     _ops.adjoint_(c, t, s, e, interval, frac, dual, primal, accumulate)
 
@@ -237,12 +251,12 @@ def set_option(name: str, value: int) -> int:
 
 @torch.library.register_fake('torchpoly::forward')
 def _forward_fake(coefficients, tables, strides, extents, interval, frac, primal):
-    return primal.new_empty((interval.shape[0], primal.shape[-1]))
+    return primal.new_empty((*interval.shape[:-1], *primal.shape[len(extents):]))
 
 
 @torch.library.register_fake('torchpoly::adjoint')
 def _adjoint_fake(coefficients, tables, strides, extents, interval, frac, dual):
-    return dual.new_empty((*extents, dual.shape[-1]))
+    return dual.new_empty((*extents, *dual.shape[interval.dim() - 1:]))
 
 
 @torch.library.register_fake('torchpoly::forward_')
@@ -263,8 +277,9 @@ def _adjoint_inplace_fake(coefficients, tables, strides, extents, interval, frac
 
 # ---------------------------------------------------------------------------
 # vmap (and so jacrev, jacfwd, hessian). The channels are independent, so a
-# batched primal or dual folds into them: one call for the whole batch. A
-# batched interval, frac or coefficient runs one call per batch element.
+# batched primal or dual's batch dim becomes its last channel dim: one call
+# for the whole batch. A batched interval, frac or coefficient runs one call
+# per batch element.
 # ---------------------------------------------------------------------------
 
 def _any_batched(dims) -> bool:
@@ -286,9 +301,8 @@ def _vmap_rule(op):
     def rule(info, in_dims, *args):
         operand_dim = in_dims[6]
         if not _any_batched(in_dims[:6]) and operand_dim is not None:
-            x = args[6].movedim(operand_dim, -2)               # (..., batch, channels)
-            y = op(*args[:6], x.flatten(-2))
-            return y.unflatten(-1, (info.batch_size, x.shape[-1])), y.dim() - 1
+            y = op(*args[:6], args[6].movedim(operand_dim, -1))  # (..., channels, batch)
+            return y, y.dim() - 1
         ys = [op(*(_select(a, d, i) for a, d in zip(args, in_dims)))
               for i in range(info.batch_size)]
         return torch.stack(ys), 0

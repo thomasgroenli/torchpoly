@@ -21,10 +21,18 @@ using OptTensorList = c10::List<std::optional<at::Tensor>>;
 
 // The inputs of one call, validated, contiguous and in kernel order. The
 // tensors are held here so the pointers in the Problem stay valid.
+//
+// Shapes: interval and frac are (*covariant, ndim), the primal is (*extents,
+// *contravariant) and the dual (*covariant, *contravariant). The kernels see
+// n = prod(covariant) samples and channels = prod(contravariant): a contiguous
+// tensor of either shape has the layout of (n, channels) or (*extents,
+// channels).
 struct Prepared {
   int64_t ndim = 0;
   int64_t n = 0;
   int64_t channels = 0;
+  std::vector<int64_t> covariant;      // the samples' shape
+  std::vector<int64_t> contravariant;  // the channels' shape
   int64_t combos = 1;
   int64_t nact = 1;
   int64_t outer = 1;
@@ -33,7 +41,8 @@ struct Prepared {
   std::vector<at::Tensor> coefs;     // caller order, contiguous
   std::vector<at::Tensor> tables;    // caller order, contiguous or undefined
   std::vector<int64_t> strides;      // caller order
-  at::Tensor interval, frac;         // contiguous
+  at::Tensor interval, frac;         // contiguous, (n, ndim)
+  at::Tensor interval_given, frac_given;  // the caller's: the sample-order cache key
 };
 
 inline const char* kName = "torchpoly";
@@ -98,8 +107,8 @@ inline Prepared prepare(TensorList coefficients, const OptTensorList& tables,
                 ": the product of the orders exceeds 2^31 - 1 combinations per sample");
   }
 
-  TORCH_CHECK(interval.dim() == 2 && interval.size(1) == ndim, kName, ": interval has shape ",
-              interval.sizes(), "; expected (n, ", ndim, ")");
+  TORCH_CHECK(interval.dim() >= 1 && interval.size(-1) == ndim, kName, ": interval has shape ",
+              interval.sizes(), "; expected (*samples, ", ndim, ")");
   TORCH_CHECK(frac.sizes() == interval.sizes(), kName, ": frac has shape ", frac.sizes(),
               "; expected ", interval.sizes(), " like interval");
   TORCH_CHECK(interval.scalar_type() == at::kInt, kName, ": interval is ",
@@ -108,9 +117,13 @@ inline Prepared prepare(TensorList coefficients, const OptTensorList& tables,
               "; expected ", dtype, " like the values");
   TORCH_CHECK(interval.device() == device && frac.device() == device, kName,
               ": interval and frac must be on ", device);
-  P.n = interval.size(0);
-  P.interval = interval.contiguous();
-  P.frac = frac.contiguous();
+  P.covariant = interval.sizes().slice(0, interval.dim() - 1).vec();
+  P.n = 1;
+  for (int64_t s : P.covariant) P.n *= s;
+  P.interval = interval.contiguous().view({P.n, ndim});
+  P.frac = frac.contiguous().view({P.n, ndim});
+  P.interval_given = interval;
+  P.frac_given = frac;
 
   // Kernel order: descending basis order, stable.
   P.perm.resize(ndim);
@@ -134,11 +147,18 @@ inline void set_extents(Prepared& P, at::IntArrayRef extents) {
   P.extents.assign(extents.begin(), extents.end());
 }
 
-// The primal grid's shape: the extents, then the channels; at most 2^31 - 1
-// elements.
-inline std::vector<int64_t> primal_shape(const Prepared& P, int64_t channels) {
+// The channels' shape: sets P.contravariant and P.channels.
+inline void set_channels(Prepared& P, at::IntArrayRef contravariant) {
+  P.contravariant = contravariant.vec();
+  P.channels = 1;
+  for (int64_t s : P.contravariant) P.channels *= s;
+}
+
+// The primal grid's shape: the extents, then the channels' shape; at most
+// 2^31 - 1 elements.
+inline std::vector<int64_t> primal_shape(const Prepared& P) {
   std::vector<int64_t> shape(P.extents);
-  shape.push_back(channels);
+  shape.insert(shape.end(), P.contravariant.begin(), P.contravariant.end());
   int64_t numel = 1;
   for (int64_t s : shape) numel *= s;
   TORCH_CHECK(numel <= std::numeric_limits<int32_t>::max(), kName, ": the primal has ", numel,
@@ -146,12 +166,41 @@ inline std::vector<int64_t> primal_shape(const Prepared& P, int64_t channels) {
   return shape;
 }
 
-// Check a primal against the extents and `channels`.
-inline void check_primal_shape(const Prepared& P, at::IntArrayRef shape, int64_t channels,
-                               const char* what) {
-  const std::vector<int64_t> want = primal_shape(P, channels);
-  TORCH_CHECK(shape.equals(want), kName, ": ", what, " has shape ", shape, "; expected ",
-              at::IntArrayRef(want), " (the bases' extents, then ", channels, " channels)");
+// The dual's shape: the samples' shape, then the channels' shape.
+inline std::vector<int64_t> dual_shape(const Prepared& P) {
+  std::vector<int64_t> shape(P.covariant);
+  shape.insert(shape.end(), P.contravariant.begin(), P.contravariant.end());
+  return shape;
+}
+
+// A primal operand, (*extents, *channels): sets the channels from it.
+inline void channels_from_primal(Prepared& P, const at::Tensor& primal, const char* what) {
+  const at::IntArrayRef shape = primal.sizes();
+  TORCH_CHECK(primal.dim() >= P.ndim &&
+                  shape.slice(0, P.ndim).equals(at::IntArrayRef(P.extents)),
+              kName, ": ", what, " has shape ", shape, "; expected the bases' extents ",
+              at::IntArrayRef(P.extents), ", then the channels");
+  set_channels(P, shape.slice(P.ndim));
+  primal_shape(P);  // the size limit
+}
+
+// A dual operand, (*samples, *channels): sets the channels from it.
+inline void channels_from_dual(Prepared& P, const at::Tensor& dual, const char* what) {
+  const at::IntArrayRef shape = dual.sizes();
+  const int64_t ncov = static_cast<int64_t>(P.covariant.size());
+  TORCH_CHECK(dual.dim() >= ncov && shape.slice(0, ncov).equals(at::IntArrayRef(P.covariant)),
+              kName, ": ", what, " has shape ", shape, "; expected the samples' shape ",
+              at::IntArrayRef(P.covariant), " (interval's without its last dim), then the "
+              "channels");
+  set_channels(P, shape.slice(ncov));
+}
+
+// A written primal or dual: exactly `want`, the shape the operand implies.
+inline void check_out_shape(const Prepared& P, const at::Tensor& out, at::IntArrayRef want,
+                            const char* what, const char* layout) {
+  TORCH_CHECK(out.sizes().equals(want), kName, ": ", what, " has shape ", out.sizes(),
+              "; expected ", want, " (", layout, ", then the channels ",
+              at::IntArrayRef(P.contravariant), ")");
 }
 
 inline void check_values(const at::Tensor& t, at::ScalarType dtype, at::Device device,
@@ -160,11 +209,6 @@ inline void check_values(const at::Tensor& t, at::ScalarType dtype, at::Device d
               "; expected ", dtype);
   TORCH_CHECK(t.device() == device, kName, ": ", what, " is on ", t.device(), "; expected ",
               device);
-}
-
-inline void check_dual_shape(const Prepared& P, const at::Tensor& dual, const char* what) {
-  TORCH_CHECK(dual.dim() == 2 && dual.size(0) == P.n, kName, ": ", what, " has shape ",
-              dual.sizes(), "; expected (", P.n, ", channels)");
 }
 
 // The Problem record for contiguous src / dst; extents in caller order.

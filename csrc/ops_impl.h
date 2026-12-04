@@ -5,8 +5,11 @@
 //   forward_(..., primal, dual, acc)    dual   (+)= A primal (masked rows untouched)
 //   adjoint_(..., dual, primal, acc)    primal (+)= A^T dual
 //
-// Each takes the bases' extents, the primal grid's shape: a primal it is
-// given must have it, and adjoint allocates one of it.
+// Shapes: interval and frac (*samples, ndim), primal (*extents, *channels),
+// dual (*samples, *channels), the samples' and the channels' shapes each any
+// number of dims (prep.h). The operand sets the channels' shape; the written
+// tensor must have the shape it implies. Each takes the bases' extents: a
+// primal it is given must start with them, and adjoint allocates one of them.
 //
 // A Backend provides
 //   template <typename T> static void forward(const Problem<T>&);
@@ -61,12 +64,9 @@ at::Tensor forward_op(at::TensorList coefficients, const OptTensorList& tables,
   Prepared P = prepare(coefficients, tables, strides, interval, frac, primal.scalar_type(),
                        primal.device());
   set_extents(P, extents);
-  TORCH_CHECK(primal.dim() == P.ndim + 1, kName, ": primal has shape ", primal.sizes(),
-              "; expected ", P.ndim, " extents and the channels");
-  P.channels = primal.size(-1);
-  check_primal_shape(P, primal.sizes(), P.channels, "primal");
+  channels_from_primal(P, primal, "primal");
   const at::Tensor src = primal.contiguous();
-  at::Tensor dual = at::empty({P.n, P.channels}, primal.options());
+  at::Tensor dual = at::empty(dual_shape(P), primal.options());
   run_forward<Backend>(P, src, dual, kFill);
   return dual;
 }
@@ -79,10 +79,9 @@ at::Tensor adjoint_op(at::TensorList coefficients, const OptTensorList& tables,
   Prepared P = prepare(coefficients, tables, strides, interval, frac, dual.scalar_type(),
                        dual.device());
   set_extents(P, extents);
-  check_dual_shape(P, dual, "dual");
-  P.channels = dual.size(1);
+  channels_from_dual(P, dual, "dual");
   const at::Tensor src = dual.contiguous();
-  at::Tensor primal = at::zeros(primal_shape(P, P.channels), dual.options());
+  at::Tensor primal = at::zeros(primal_shape(P), dual.options());
   run_adjoint<Backend>(P, src, primal);
   return primal;
 }
@@ -96,14 +95,9 @@ void forward_inplace_op(at::TensorList coefficients, const OptTensorList& tables
   Prepared P = prepare(coefficients, tables, strides, interval, frac, primal.scalar_type(),
                        primal.device());
   set_extents(P, extents);
-  TORCH_CHECK(primal.dim() == P.ndim + 1, kName, ": primal has shape ", primal.sizes(),
-              "; expected ", P.ndim, " extents and the channels");
-  P.channels = primal.size(-1);
-  check_primal_shape(P, primal.sizes(), P.channels, "primal");
+  channels_from_primal(P, primal, "primal");
   check_values(dual, primal.scalar_type(), primal.device(), "dual");
-  check_dual_shape(P, dual, "dual");
-  TORCH_CHECK(dual.size(1) == P.channels, kName, ": dual has ", dual.size(1),
-              " channels; primal has ", P.channels);
+  check_out_shape(P, dual, dual_shape(P), "dual", "the samples' shape");
   check_no_overlap(dual, P, primal, "dual");
   const at::Tensor src = primal.contiguous();
   at::Tensor out = dual.is_contiguous() ? dual : dual.contiguous();
@@ -120,10 +114,9 @@ void adjoint_inplace_op(at::TensorList coefficients, const OptTensorList& tables
   Prepared P = prepare(coefficients, tables, strides, interval, frac, dual.scalar_type(),
                        dual.device());
   set_extents(P, extents);
-  check_dual_shape(P, dual, "dual");
-  P.channels = dual.size(1);
+  channels_from_dual(P, dual, "dual");
   check_values(primal, dual.scalar_type(), dual.device(), "primal");
-  check_primal_shape(P, primal.sizes(), P.channels, "primal");
+  check_out_shape(P, primal, primal_shape(P), "primal", "the bases' extents");
   check_no_overlap(primal, P, dual, "primal");
   const at::Tensor src = dual.contiguous();
   at::Tensor out = primal.is_contiguous() ? primal : primal.contiguous();

@@ -10,7 +10,8 @@
 namespace torchpoly {
 namespace {
 
-// Sample tensors and addressing, as bytes: the cache key.
+// Sample tensors and addressing, as bytes: the cache key. The sample tensors
+// are the caller's (P.interval and P.frac are views made per call).
 std::string identity(const Prepared& P) {
   std::string k;
   auto put = [&](int64_t v) { k.append(reinterpret_cast<const char*>(&v), sizeof(v)); };
@@ -18,10 +19,12 @@ std::string identity(const Prepared& P) {
     put(reinterpret_cast<intptr_t>(t.unsafeGetTensorImpl()));
     put(reinterpret_cast<intptr_t>(t.data_ptr()));
     put(t.is_inference() ? -1 : static_cast<int64_t>(t._version()));
-    put(t.size(0));
+    put(t.dim());
+    for (int64_t s : t.sizes()) put(s);
+    for (int64_t s : t.strides()) put(s);
   };
-  tensor(P.interval);
-  tensor(P.frac);
+  tensor(P.interval_given);
+  tensor(P.frac_given);
   put(P.ndim);
   for (int64_t d = 0; d < P.ndim; ++d) {
     put(P.extents[d]);

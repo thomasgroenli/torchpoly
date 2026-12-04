@@ -172,9 +172,8 @@ class System:
 
     def values(self, c, names=None):
         """{term: (n, F, C)}: every field's term at the points."""
-        flat = c.flatten(-2)
-        return {t: torchpoly.forward(self.terms[t].bases, self.iv, self.fr, flat)
-                .view(-1, *c.shape[-2:]) for t in (names or self.K)}
+        return {t: torchpoly.forward(self.terms[t].bases, self.iv, self.fr, c)
+                for t in (names or self.K)}
 
     def apply(self, c):
         vals = self.values(c)
@@ -185,22 +184,20 @@ class System:
         return r if self.target is None else r - self.target
 
     def apply_t(self, r, out):
-        """out += R^T r, r of shape (n, E, C)."""
-        flat = out.flatten(-2)
+        """out += R^T r, r of shape (n, E, C); out (nx + 3, ny + 3, F, C), in place."""
         for t, K in self.K.items():
             dual = (K * r[:, :, None]).sum(1)
-            torchpoly.adjoint_(self.terms[t].bases, self.iv, self.fr, dual.flatten(1), flat)
+            torchpoly.adjoint_(self.terms[t].bases, self.iv, self.fr, dual, out)
 
     def diag(self, out):
         """out += diag(R^T R), per field and scenario: the coefficients of each
         pair of terms on a field, with the terms' pieces multiplied slot by slot."""
-        flat = out.flatten(-2)
         names = list(self.K)
         for i, t in enumerate(names):
             for t2 in names[i:]:
                 dual = (self.K[t] * self.K[t2]).sum(1) * (1.0 if t2 == t else 2.0)
                 prod = self.terms[t].times(self.terms[t2])
-                torchpoly.adjoint_(prod.bases, self.iv, self.fr, dual.flatten(1), flat)
+                torchpoly.adjoint_(prod.bases, self.iv, self.fr, dual, out)
 
 
 def coefficients(n, E, F, C, equations, like):
@@ -344,8 +341,7 @@ class Cavity:
         x, y = torch.broadcast_tensors(torch.as_tensor(x, dtype=self.dtype, device=self.dev),
                                        torch.as_tensor(y, dtype=self.dtype, device=self.dev))
         iv, fr = self.encode(x.ravel(), y.ravel())
-        out = torchpoly.forward(self.terms['val'].bases, iv, fr, state.flatten(-2))
-        return out.view(-1, *state.shape[-2:])[:, field]
+        return torchpoly.forward(self.terms['val'].bases, iv, fr, state)[:, field]
 
     def streamfunction(self, c):
         """psi (n + 3, n + 3, 1, C) by least squares: psi_y = u, psi_x = -v at

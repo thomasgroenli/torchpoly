@@ -7,8 +7,9 @@ ix_d and f_d the sample's interval and fraction in dimension d:
     cell_d = (ix_d * stride_d + table_d[ix_d mod table_period_d, j_d]) mod extent_d
 
 and dual[s] = sum_j weight * primal[cell_0, ..., cell_{ndim-1}], the primal
-of shape (*extents, channels) with the bases' extents. The adjoint is the
-transpose. A sample with a NaN fraction has a zero row. The oracle of
+of shape (*extents, *channels) with the bases' extents, interval and frac
+(*samples, ndim) and the dual (*samples, *channels). The adjoint is the
+transpose. A sample with a NaN fraction gets zeros. The oracle of
 torchpoly.encode is torchpoly.KnotVector.encode.
 
 All arithmetic is exact integer or float64; use it for small problems.
@@ -25,6 +26,10 @@ def _numpy(t, dtype=None):
     if hasattr(t, 'detach'):
         t = t.detach().cpu().numpy()
     return np.asarray(t, dtype=dtype)
+
+
+def _prod(shape) -> int:
+    return int(np.prod(shape, dtype=np.int64))
 
 
 def _bases(bases):
@@ -47,7 +52,8 @@ def _terms(bases, interval, frac, absolute=False):
     magnitude of every rounded intermediate)."""
     bases = [(np.abs(c) if absolute else c, s, t, e) for c, s, t, e in _bases(bases)]
     ix = _numpy(interval, np.int64)
-    f = _numpy(frac, np.float64)
+    ix = ix.reshape(-1, ix.shape[-1])
+    f = _numpy(frac, np.float64).reshape(ix.shape)
     if absolute:
         f = np.abs(f)
     keep = ~np.isnan(f).any(axis=1)
@@ -68,30 +74,37 @@ def _terms(bases, interval, frac, absolute=False):
 
 
 def forward(bases, interval, frac, primal, absolute=False):
-    """dual = A(x) primal, float64, masked rows zero. absolute: the same sum
-    over absolute values (the scale of its rounding error)."""
+    """dual = A(x) primal, float64, masked samples zero. absolute: the same
+    sum over absolute values (the scale of its rounding error)."""
     p = _numpy(primal, np.float64)
     if absolute:
         p = np.abs(p)
     extents = tuple(e for _, _, _, e in _bases(bases))
-    if p.shape[:-1] != extents:
+    if p.shape[:len(extents)] != extents:
         raise ValueError(f'primal has shape {p.shape}; the bases\' extents are {extents}')
-    channels = p.shape[-1]
-    flat = p.reshape(-1, channels)
-    out = np.zeros((len(_numpy(interval)), channels))
+    channels = p.shape[len(extents):]
+    flat = p.reshape(_prod(extents), _prod(channels))
+    samples = _numpy(interval).shape[:-1]
+    out = np.zeros((_prod(samples), flat.shape[1]))
     for rows, cell, weight in _terms(bases, interval, frac, absolute):
         out[rows] += weight[:, None] * flat[cell]
-    return out
+    return out.reshape(*samples, *channels)
 
 
 def adjoint(bases, interval, frac, dual, absolute=False):
-    """primal = A(x)^T dual, float64, of shape (*extents, channels). absolute:
-    the same sum over absolute values (the scale of its rounding error)."""
+    """primal = A(x)^T dual, float64, of shape (*extents, *channels).
+    absolute: the same sum over absolute values (the scale of its rounding
+    error)."""
     d = _numpy(dual, np.float64)
     if absolute:
         d = np.abs(d)
     extents = tuple(e for _, _, _, e in _bases(bases))
-    flat = np.zeros((int(np.prod(extents, dtype=np.int64)), d.shape[1]))
+    samples = _numpy(interval).shape[:-1]
+    if d.shape[:len(samples)] != samples:
+        raise ValueError(f'dual has shape {d.shape}; the samples\' shape is {samples}')
+    channels = d.shape[len(samples):]
+    d = d.reshape(_prod(samples), _prod(channels))
+    flat = np.zeros((_prod(extents), d.shape[1]))
     for rows, cell, weight in _terms(bases, interval, frac, absolute):
         np.add.at(flat, cell, weight[:, None] * d[rows])
-    return flat.reshape(*extents, d.shape[1])
+    return flat.reshape(*extents, *channels)
