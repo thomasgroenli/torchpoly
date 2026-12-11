@@ -32,7 +32,7 @@ frac = frac.float()
 dual = torchpoly.forward([cubic] * 3, interval, frac, primal)        # (*samples, *channels)
 grid = torchpoly.adjoint([cubic] * 3, interval, frac, dual)          # (64, 64, 64, *channels)
 
-# In place, accumulating (or overwriting with accumulate=False):
+# In place, adding into the output (accumulate=False clears it first):
 torchpoly.forward_([cubic] * 3, interval, frac, primal, dual)        # dual   += A primal
 torchpoly.adjoint_([cubic] * 3, interval, frac, dual, grid)          # primal += Aᵀ dual
 ```
@@ -83,14 +83,16 @@ element (shared vertices plus a midpoint) has period 1, order 3 and stride
 extent is `2n`.
 
 **Masking.** A sample with a NaN fraction in any dimension is masked: its row
-of `A` is zero and nothing is written for it. The functional `forward` gives
-it a zero row; the in-place `forward_` leaves its row as it was, whether it
-accumulates or overwrites; the adjoint scatters nothing from it. A fraction
-of ±inf is not a mask (the polynomials are evaluated there).
+of `A` is zero. The forward gives it zeros (adds zero to its row), and the
+adjoint never reads its row of the dual, so a NaN there does not spread. A
+fraction of ±inf is not a mask (the polynomials are evaluated there).
 
-**Accumulation.** `forward_` and `adjoint_` add into their output by default.
-`accumulate=False` overwrites: `forward_` writes every unmasked row,
-`adjoint_` clears the grid first.
+**Accumulation.** `forward_` and `adjoint_` add into their output:
+`dual += A primal` and `primal += Aᵀ dual`. With `accumulate=False` the
+output is cleared first, so it ends as `forward` and `adjoint` give it. The
+forward clears each row as it computes it, at no cost (a row is one
+sample's); the adjoint clears the grid before scattering (samples share
+cells).
 
 ## Bases and knot vectors
 

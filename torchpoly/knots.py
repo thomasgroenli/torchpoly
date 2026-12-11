@@ -134,8 +134,8 @@ class KnotVector:
         """World ``x`` -> ``(interval, frac)``.
 
         - **Masked:** ``(0, nan)`` for NaN, and for ``±∞`` on a periodic knot
-          vector, which has no position on the period. The operators write
-          nothing for a masked sample.
+          vector, which has no position on the period. A masked sample's
+          row of the operator is zero.
         - **Periodic** (finite extent): whole periods are taken off until
           ``x`` is in ``[base[0], base[-1])``, then it is located.
         - **Ghost knots** (infinite extent), as genspline's encode:

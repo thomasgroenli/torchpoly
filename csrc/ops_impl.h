@@ -1,9 +1,14 @@
 // The four operators, written once over a backend (CPU or CUDA).
 //
-//   forward(...,  primal)            -> dual    = A primal (masked rows zero)
+//   forward(...,  primal)            -> dual    = A primal
 //   adjoint(...,  dual)              -> primal  = A^T dual
-//   forward_(..., primal, dual, acc)    dual   (+)= A primal (masked rows untouched)
-//   adjoint_(..., dual, primal, acc)    primal (+)= A^T dual
+//   forward_(..., primal, dual, acc)    dual   += A primal
+//   adjoint_(..., dual, primal, acc)    primal += A^T dual
+//
+// Without acc the in-place ops clear their output first. The forward, a
+// gather, clears each row as it computes it (a row is one sample's) and
+// reads the dual only to accumulate; the adjoint, a scatter, clears the grid
+// beforehand (samples share cells). A masked sample's row of A is zero.
 //
 // Shapes: interval and frac (*samples, ndim), primal (*extents, *channels),
 // dual (*samples, *channels), the samples' and the channels' shapes each any
@@ -28,10 +33,11 @@
 namespace torchpoly {
 
 template <class Backend>
-void run_forward(const Prepared& P, const at::Tensor& src, const at::Tensor& dst, int32_t mode) {
+void run_forward(const Prepared& P, const at::Tensor& src, const at::Tensor& dst,
+                 bool accumulate) {
   if (P.n == 0 || P.channels == 0) return;
   AT_DISPATCH_FLOATING_TYPES(src.scalar_type(), "torchpoly.forward", [&] {
-    Backend::template forward<scalar_t>(make_problem<scalar_t>(P, src, dst, mode));
+    Backend::template forward<scalar_t>(make_problem<scalar_t>(P, src, dst, accumulate));
   });
 }
 
@@ -39,7 +45,7 @@ template <class Backend>
 void run_adjoint(const Prepared& P, const at::Tensor& src, const at::Tensor& dst) {
   if (P.n == 0 || P.channels == 0) return;
   AT_DISPATCH_FLOATING_TYPES(src.scalar_type(), "torchpoly.adjoint", [&] {
-    Backend::template adjoint<scalar_t>(make_problem<scalar_t>(P, src, dst, kAccumulate), P,
+    Backend::template adjoint<scalar_t>(make_problem<scalar_t>(P, src, dst, true), P,
                                         dst.numel());
   });
 }
@@ -67,7 +73,7 @@ at::Tensor forward_op(at::TensorList coefficients, const OptTensorList& tables,
   channels_from_primal(P, primal, "primal");
   const at::Tensor src = primal.contiguous();
   at::Tensor dual = at::empty(dual_shape(P), primal.options());
-  run_forward<Backend>(P, src, dual, kFill);
+  run_forward<Backend>(P, src, dual, false);
   return dual;
 }
 
@@ -100,8 +106,12 @@ void forward_inplace_op(at::TensorList coefficients, const OptTensorList& tables
   check_out_shape(P, dual, dual_shape(P), "dual", "the samples' shape");
   check_no_overlap(dual, P, primal, "dual");
   const at::Tensor src = primal.contiguous();
-  at::Tensor out = dual.is_contiguous() ? dual : dual.contiguous();
-  run_forward<Backend>(P, src, out, accumulate ? kAccumulate : kOverwrite);
+  // A non-contiguous dual is written through a contiguous copy, which needs
+  // its values only to accumulate.
+  at::Tensor out = dual.is_contiguous() ? dual
+                   : accumulate         ? dual.contiguous()
+                                        : at::empty(dual.sizes(), dual.options());
+  run_forward<Backend>(P, src, out, accumulate);
   if (!out.is_same(dual)) dual.copy_(out);
 }
 
@@ -119,7 +129,9 @@ void adjoint_inplace_op(at::TensorList coefficients, const OptTensorList& tables
   check_out_shape(P, primal, primal_shape(P), "primal", "the bases' extents");
   check_no_overlap(primal, P, dual, "primal");
   const at::Tensor src = dual.contiguous();
-  at::Tensor out = primal.is_contiguous() ? primal : primal.contiguous();
+  at::Tensor out = primal.is_contiguous() ? primal
+                   : accumulate           ? primal.contiguous()
+                                          : at::empty(primal.sizes(), primal.options());
   if (!accumulate) out.zero_();
   run_adjoint<Backend>(P, src, out);
   if (!out.is_same(primal)) primal.copy_(out);

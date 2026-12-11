@@ -12,7 +12,7 @@
 //   stride(d)            cell = ix * stride + entry
 //   block, ch, tk        threads per block, channels per pass, samples per thread
 //   tail                 channels % ch: the last pass's width (0: none)
-//   mode                 forward write mode (Mode)
+//   accumulate           forward: add into the dual, else clear each row first
 //   cache0               keep dim 0's factors per sample
 //   vec, stage           forward: 16-byte primal row loads; staged dual write-back
 //   grouped              adjoint: the grouped warp scatter
@@ -351,10 +351,12 @@ __device__ __forceinline__ void forward_chunk(const Problem<typename S::T>& P, c
 #pragma unroll
     for (int c = 0; c < NCH; ++c) acc[k][c] = T(0);
   }
-  if (S::mode == kAccumulate) {
+  // A row is its sample's alone: start from it to accumulate, else from
+  // zero, which clears it. A masked sample adds nothing.
+  if (S::accumulate) {
 #pragma unroll
     for (int k = 0; k < TK; ++k) {
-      if (!X.valid[k]) continue;
+      if (X.sn[k] >= P.n) continue;
       const T* row = P.dst + X.sn[k] * C + ch_base;
 #pragma unroll
       for (int c = 0; c < NCH; ++c) acc[k][c] = row[c];
@@ -377,31 +379,28 @@ __device__ __forceinline__ void forward_chunk(const Problem<typename S::T>& P, c
     }
   });
   if (S::stage) {
-    // Rows of the block's chunk in a shared tile (S::ch + 1 wide: the odd
-    // stride spreads a lane's own-row writes over the banks; the last
-    // column flags a row to write), then stored by consecutive threads.
+    // Rows of the block's chunk (row r is sample base + r) in a shared tile
+    // (S::ch + 1 wide: the odd stride spreads a lane's own-row writes over
+    // the banks), then the rows in range stored by consecutive threads.
     constexpr int ROW = S::ch + 1;
 #pragma unroll
     for (int k = 0; k < TK; ++k) {
       const int r = k * S::block + threadIdx.x;
-      const bool write = X.valid[k] || (S::mode == kFill && X.sn[k] < P.n);
 #pragma unroll
       for (int c = 0; c < NCH; ++c) tile[r * ROW + c] = acc[k][c];
-      tile[r * ROW + S::ch] = write ? T(1) : T(0);
     }
     __syncthreads();
     constexpr int total = TK * S::block * NCH;
     for (int e = threadIdx.x; e < total; e += S::block) {
       const int r = e / NCH, c = e - r * NCH;
-      if (tile[r * ROW + S::ch] != T(0)) P.dst[(base + r) * C + ch_base + c] = tile[r * ROW + c];
+      if (base + r < P.n) P.dst[(base + r) * C + ch_base + c] = tile[r * ROW + c];
     }
     __syncthreads();
     return;
   }
 #pragma unroll
   for (int k = 0; k < TK; ++k) {
-    // Masked samples write nothing, except into a fresh output (kFill).
-    if (!(X.valid[k] || (S::mode == kFill && X.sn[k] < P.n))) continue;
+    if (X.sn[k] >= P.n) continue;
     T* row = P.dst + X.sn[k] * C + ch_base;
 #pragma unroll
     for (int c = 0; c < NCH; ++c) row[c] = acc[k][c];

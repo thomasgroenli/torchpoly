@@ -129,18 +129,18 @@ void cpu_forward(const Problem<T>& P) {
       SampleState<T> S(P);
       std::vector<T> acc(C);
       for (int64_t s = begin; s < end; ++s) {
+        // The row is this sample's alone: start from it to accumulate, else
+        // from zero, which clears it. A masked sample adds nothing.
         T* out = P.dst + s * C;
-        if (!S.load(P, s)) {
-          if (P.mode == kFill) std::fill(out, out + C, T(0));
-          continue;
-        }
-        if (P.mode == kAccumulate) std::copy(out, out + C, acc.begin());
+        if (P.accumulate) std::copy(out, out + C, acc.begin());
         else std::fill(acc.begin(), acc.end(), T(0));
         T* a = acc.data();
-        S.walk(P, [&](T w, int32_t off) {
-          const T* src = P.src + off;
-          for (int32_t c = 0; c < C; ++c) a[c] += w * src[c];
-        });
+        if (S.load(P, s)) {
+          S.walk(P, [&](T w, int32_t off) {
+            const T* src = P.src + off;
+            for (int32_t c = 0; c < C; ++c) a[c] += w * src[c];
+          });
+        }
         std::copy(acc.begin(), acc.end(), out);
       }
     });

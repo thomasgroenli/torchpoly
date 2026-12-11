@@ -30,16 +30,25 @@ class Oracle:
         self.adj_abs = ref.adjoint(bases, interval, frac, dual, absolute=True)
 
     def check(self, tc, msg=''):
-        """Forward and adjoint, each element within tol of the sum of its
-        terms' magnitudes."""
+        """Forward and adjoint, functional and in place (adding onto the
+        problem's other operand, and cleared first), each element within tol
+        of the sum of its terms' magnitudes."""
         bases, interval, frac, primal, dual, ext = self.args
         t = tol(primal.dtype)
-        got = torchpoly.forward(bases, interval, frac, primal)
-        tc.assertEqual(tuple(got.shape), self.fwd.shape)
-        tc.assertLess(err(got, self.fwd, self.fwd_abs), t, f'forward {msg}')
-        got = torchpoly.adjoint(bases, interval, frac, dual)
-        tc.assertEqual(tuple(got.shape), self.adj.shape)
-        tc.assertLess(err(got, self.adj, self.adj_abs), t, f'adjoint {msg}')
+        for name, op, op_, src, onto, want, scale in (
+                ('forward', torchpoly.forward, torchpoly.forward_, primal, dual,
+                 self.fwd, self.fwd_abs),
+                ('adjoint', torchpoly.adjoint, torchpoly.adjoint_, dual, primal,
+                 self.adj, self.adj_abs)):
+            got = op(bases, interval, frac, src)
+            tc.assertEqual(tuple(got.shape), want.shape)
+            tc.assertLess(err(got, want, scale), t, f'{name} {msg}')
+            before = onto.double().cpu().numpy()
+            for accumulate in (True, False):
+                out = onto.clone()
+                op_(bases, interval, frac, src, out, accumulate=accumulate)
+                w, s = (before + want, np.abs(before) + scale) if accumulate else (want, scale)
+                tc.assertLess(err(out, w, s), t, f'{name}_ accumulate={accumulate} {msg}')
 
 
 def check(tc, bases, interval, frac, primal, dual, ext, msg=''):
@@ -65,9 +74,9 @@ class Golden(unittest.TestCase):
             # Functional: the masked row is zero.
             d = torchpoly.forward([b], iv, fr, p)
             self.assertEqual(d[:, 0].tolist(), [15.0, 0.0, 35.0, 25.0])
-            # In place: the masked row keeps what it held, in both modes.
+            # In place, += A p: the masked row adds zero, or is cleared first.
             for accumulate, want in ((True, [115.0, 100.0, 135.0, 125.0]),
-                                     (False, [15.0, 100.0, 35.0, 25.0])):
+                                     (False, [15.0, 0.0, 35.0, 25.0])):
                 d = torch.full((4, 1), 100.0, device=dev)
                 torchpoly.forward_([b], iv, fr, p, d, accumulate=accumulate)
                 self.assertEqual(d[:, 0].tolist(), want, dev)
@@ -174,31 +183,30 @@ class Randomized(unittest.TestCase):
                                             f'scatter {scatter} adj_tile {adj_tile}')
 
     def test_inplace(self):
+        """Both in-place ops add into their output, cleared first with
+        accumulate=False (the oracle's check). A masked sample's row of A is
+        zero: its row of the dual is kept when the forward accumulates and
+        zero when it does not, exactly as the functional forward gives it;
+        the adjoint never reads it, so a NaN there does not spread."""
         for dev, dtype in itertools.product(devices(), DTYPES):
             bases, iv, fr, p, d, ext = random_problem(self.rng, 2, 500, 6, dtype=dtype,
                                                       device=dev, mask=0.2)
             masked = torch.isnan(fr).any(1)
-            keep = (~masked).cpu().numpy()[:, None]
-            fwd = ref.forward(bases, iv, fr, p)
-            fwd_abs = ref.forward(bases, iv, fr, p, absolute=True)
-            d0 = d.double().cpu().numpy()
+            oracle = Oracle(bases, iv, fr, p, d, ext)
+            oracle.check(self, f'{dev} {dtype}')
             out = d.clone()
             torchpoly.forward_(bases, iv, fr, p, out)
-            self.assertLess(err(out, d0 + fwd, np.abs(d0) + fwd_abs), tol(dtype))
-            out = d.clone()
+            self.assertTrue(torch.equal(out[masked], d[masked]))
             torchpoly.forward_(bases, iv, fr, p, out, accumulate=False)
-            self.assertLess(err(out, np.where(keep, fwd, d0), np.where(keep, fwd_abs, 1.0)),
-                            tol(dtype))
-            self.assertTrue(torch.equal(out[masked], d[masked]))     # masked rows untouched
-            adj = ref.adjoint(bases, iv, fr, d)
-            adj_abs = ref.adjoint(bases, iv, fr, d, absolute=True)
-            p0 = p.double().cpu().numpy()
-            out = p.clone()
-            torchpoly.adjoint_(bases, iv, fr, d, out)
-            self.assertLess(err(out, p0 + adj, np.abs(p0) + adj_abs), tol(dtype))
-            out = p.clone()
-            torchpoly.adjoint_(bases, iv, fr, d, out, accumulate=False)
-            self.assertLess(err(out, adj, adj_abs), tol(dtype))
+            self.assertFalse(out[masked].any())
+            self.assertTrue(torch.equal(out, torchpoly.forward(bases, iv, fr, p)))
+            nan_rows = torch.where(masked[:, None], float('nan'), d)
+            for accumulate in (True, False):
+                out = torch.zeros_like(p)
+                torchpoly.adjoint_(bases, iv, fr, nan_rows, out, accumulate=accumulate)
+                self.assertLess(err(out, oracle.adj, oracle.adj_abs), tol(dtype))
+            self.assertLess(err(torchpoly.adjoint(bases, iv, fr, nan_rows), oracle.adj,
+                                oracle.adj_abs), tol(dtype))
 
     def test_noncontiguous(self):
         for dev in devices():
@@ -209,13 +217,16 @@ class Randomized(unittest.TestCase):
             self.assertFalse(pt.is_contiguous())
             want = ref.forward(bases, iv, fr, p)
             self.assertLess(rel_err(torchpoly.forward(bases, iv, frt, pt), want), 2e-5)
-            out = torch.zeros(4, 300, device=dev).t()                  # non-contiguous output
-            torchpoly.forward_(bases, iv, fr, p, out)
-            self.assertLess(rel_err(out, want), 2e-5)
-            want = ref.adjoint(bases, iv, fr, d)
-            out = torch.zeros(4, ext[1], ext[0], device=dev).permute(2, 1, 0)
-            torchpoly.adjoint_(bases, iv, fr, d[:, :4], out)
-            self.assertLess(rel_err(out, want[..., :4]), 2e-5)
+            # Non-contiguous outputs: onto zeros, and over 7s cleared first.
+            for accumulate, fill in ((True, 0.0), (False, 7.0)):
+                out = torch.full((4, 300), fill, device=dev).t()
+                torchpoly.forward_(bases, iv, fr, p, out, accumulate=accumulate)
+                self.assertLess(rel_err(out, want), 2e-5)
+            want_a = ref.adjoint(bases, iv, fr, d)
+            for accumulate, fill in ((True, 0.0), (False, 7.0)):
+                out = torch.full((4, ext[1], ext[0]), fill, device=dev).permute(2, 1, 0)
+                torchpoly.adjoint_(bases, iv, fr, d[:, :4], out, accumulate=accumulate)
+                self.assertLess(rel_err(out, want_a[..., :4]), 2e-5)
 
     def test_exact_wrap(self):
         """Intervals near the int32 limits with strides and tables: cells are
@@ -800,9 +811,9 @@ class Autograd(unittest.TestCase):
         with torch.cuda.device(dev):
             for residency in (-1, 2):    # default, and the chunk queue
                 with options(residency=residency):
-                    # No masked samples: overwritten outputs keep masked rows.
+                    # Masked samples included: replays over 7s must clear their rows.
                     bases, iv, fr, p, d, ext = random_problem(self.rng, 3, 3000, 5, device=dev,
-                                                              sort=True, span=4.0, mask=0)
+                                                              sort=True, span=4.0, mask=0.05)
                     want_f = torchpoly.forward(bases, iv, fr, p)
                     want_a = torchpoly.adjoint(bases, iv, fr, d)
                     out_f, out_a = torch.empty_like(want_f), torch.empty_like(want_a)

@@ -212,9 +212,11 @@ inline void check_values(const at::Tensor& t, at::ScalarType dtype, at::Device d
 }
 
 // The Problem record for contiguous src / dst; extents in caller order.
+// accumulate: the forward adds into dst, else clears each row first (the
+// adjoint always adds).
 template <typename T>
 Problem<T> make_problem(const Prepared& P, const at::Tensor& src, const at::Tensor& dst,
-                        int32_t mode) {
+                        bool accumulate) {
   Problem<T> R{};
   R.interval = P.interval.data_ptr<int32_t>();
   R.frac = P.frac.data_ptr<T>();
@@ -225,7 +227,7 @@ Problem<T> make_problem(const Prepared& P, const at::Tensor& src, const at::Tens
   R.nact = static_cast<int32_t>(P.nact);
   R.channels = static_cast<int32_t>(P.channels);
   R.outer = static_cast<int32_t>(P.outer);
-  R.mode = mode;
+  R.accumulate = accumulate ? 1 : 0;
   // Primal strides in caller order: dim 0 slowest, channels fastest.
   std::vector<int64_t> pstride(P.ndim);
   int64_t s = P.channels;

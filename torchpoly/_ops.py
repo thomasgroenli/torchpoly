@@ -214,21 +214,23 @@ def adjoint(bases: Sequence[Basis], interval: torch.Tensor, frac: torch.Tensor,
 
 def forward_(bases: Sequence[Basis], interval: torch.Tensor, frac: torch.Tensor,
              primal: torch.Tensor, dual: torch.Tensor, *, accumulate: bool = True) -> None:
-    """In place: ``dual += A(x) primal``, or with ``accumulate=False``
-    ``dual = A(x) primal``; ``dual`` is ``(*samples, *channels)``, the
-    channels' shape the primal's (see :func:`forward`). Nothing is written
-    for a masked sample, so it keeps what it held in either mode. ``dual``
-    may be any strided tensor without internal overlap (a non-contiguous one
-    is written through a contiguous copy); pass the tensor to write itself,
-    not a ``reshape`` of it, which may be a copy. Not differentiable."""
+    """In place: ``dual += A(x) primal``; with ``accumulate=False`` ``dual``
+    is cleared first, so it ends as :func:`forward` gives it. ``dual`` is
+    ``(*samples, *channels)``, the channels' shape the primal's (see
+    :func:`forward`). It may be any strided tensor without internal overlap
+    (a non-contiguous one is written through a contiguous copy); pass the
+    tensor to write itself, not a ``reshape`` of it, which may be a copy.
+    Not differentiable."""
     c, t, s, e = _unpack(bases)
     _ops.forward_(c, t, s, e, interval, frac, primal, dual, accumulate)
 
 
 def adjoint_(bases: Sequence[Basis], interval: torch.Tensor, frac: torch.Tensor,
              dual: torch.Tensor, primal: torch.Tensor, *, accumulate: bool = True) -> None:
-    """In place: ``primal += A(x)^T dual``, or with ``accumulate=False``
-    ``primal = A(x)^T dual`` (the grid is cleared first). ``primal`` is
+    """In place: ``primal += A(x)^T dual``; with ``accumulate=False``
+    ``primal`` is cleared first, so it ends as :func:`adjoint` gives it.
+    Masked samples contribute nothing (their rows of ``dual`` are not read).
+    ``primal`` is
     ``(*extents, *channels)`` with the bases' extents and the channels' shape
     of ``dual`` (see :func:`adjoint`). As for :func:`forward_`, it may be
     non-contiguous, and should be the tensor itself, not a ``reshape`` of

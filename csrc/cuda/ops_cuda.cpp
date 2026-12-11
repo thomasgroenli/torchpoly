@@ -165,7 +165,7 @@ void specialize(const Problem<T>& P, const Config& c, bool adjoint, std::string&
   put(c.ch);
   put(P.channels % c.ch);
   put(c.tk);
-  put(adjoint ? 0 : P.mode);
+  put(adjoint ? 0 : P.accumulate);
   put(c.cache0);
   put(c.vec);
   put(c.stage);
@@ -199,9 +199,9 @@ std::string source(const Problem<T>& P, const Config& c, bool adjoint) {
     << "  static constexpr int ndim = " << P.ndim << ", nact = " << P.nact
     << ", outer = " << P.outer << ";\n"
     << "  static constexpr int block = " << c.block << ", ch = " << c.ch
-    << ", tail = " << P.channels % c.ch << ", tk = " << c.tk
-    << ", mode = " << (adjoint ? 0 : P.mode) << ";\n"
-    << "  static constexpr bool cache0 = " << c.cache0 << ", vec = " << c.vec
+    << ", tail = " << P.channels % c.ch << ", tk = " << c.tk << ";\n"
+    << "  static constexpr bool accumulate = " << (adjoint ? 0 : P.accumulate)
+    << ", cache0 = " << c.cache0 << ", vec = " << c.vec
     << ", stage = " << c.stage << ", grouped = " << c.grouped << ", queue = " << c.queue
     << ";\n";
   const char* fn = "  __host__ __device__ static constexpr ";

@@ -13,9 +13,9 @@
 //
 // Row (s, :) of A has, for every combination of slots (one per dimension),
 // the product of the factors at the flat cell of the per-dimension cells.
-// The forward computes dual = A primal, the adjoint primal = A^T dual.
-// A sample with a NaN fraction in any dimension is masked: its row of A is
-// zero and nothing is written for it.
+// The forward computes dual += A primal, the adjoint primal += A^T dual;
+// without accumulation the output is cleared first. A sample with a NaN
+// fraction in any dimension is masked: its row of A is zero.
 //
 // This header holds what the CPU and CUDA kernels share: the problem
 // record and the per-dimension math. It is also compiled at run time by
@@ -42,13 +42,6 @@ typedef unsigned long long uint64_t;
 namespace torchpoly {
 
 constexpr int kMaxDims = 32;
-
-// Forward write modes.
-enum Mode : int32_t {
-  kAccumulate = 0,  // dual += A primal
-  kOverwrite = 1,   // dual = A primal on unmasked rows; masked rows keep their values
-  kFill = 2,        // dual = A primal, masked rows written as zero (fresh outputs)
-};
 
 // One dimension, in kernel order: dimensions run in descending order of
 // basis order, so the order-1 dimensions come last and fold into one factor
@@ -80,7 +73,7 @@ struct Problem {
   int32_t nact;             // dims 0 .. nact-1 have order > 1 (at least 1)
   int32_t channels;
   int32_t outer;            // prod of order over dims 1 .. nact-1
-  int32_t mode;             // forward only (Mode)
+  int32_t accumulate;       // forward only: 1 adds into dst, 0 clears each row first
   int32_t pad;
   Dim<T> dim[kMaxDims];
 };
