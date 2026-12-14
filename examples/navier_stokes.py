@@ -147,6 +147,13 @@ import torch
 import torchpoly
 from spacetime import CUBIC, derivative, knot_vectors, pcg
 
+# Block runs its points in chunks, so it calls the adjoint many times. By
+# default the CUDA adjoint measures the samples' working set on every call to
+# choose its blocks per SM: about 10 ms each (read back to the host), and for
+# quadrature points ordered by cell it chooses a slower launch than the
+# natural grid (63 M points: 215 ms against 119 ms). Use the natural grid.
+torchpoly.set_option('residency', 0)
+
 U, W, PB = slice(0, 3), slice(3, 6), 6            # fields: u, omega, Bernoulli P
 
 
@@ -232,12 +239,13 @@ class Spectral:
 
 
 def simulate(dev, particles, seed, N=64, nu=0.035, k0=2.0, urms=1.0, t0=1.0, T=2.0,
-             dt=0.005, obs_every=10, eval_every=25):
+             dt=0.005, obs_every=10, eval_every=25, spectral=Spectral):
     """Spin up to t0, then over [t0, t0 + T] (times counted from t0): the
     particles' positions and velocities every obs_every steps, and u, omega,
-    p, P on the grid every eval_every steps and at the observation times."""
+    p, P on the grid every eval_every steps and at the observation times.
+    spectral(N, nu, dev) makes the solver (a Spectral)."""
     tic = time.perf_counter()
-    S = Spectral(N, nu, dev)
+    S = spectral(N, nu, dev)
     uh = S.initial(k0, urms, seed)
     for _ in range(int(round(t0 / dt))):
         uh = rk4(S, uh, None, dt)[0]
@@ -256,8 +264,9 @@ def simulate(dev, particles, seed, N=64, nu=0.035, k0=2.0, urms=1.0, t0=1.0, T=2
         if i < steps:
             uh, x = rk4(S, uh, x, dt)
     sync(dev)
-    return dict(N=N, nu=nu, T=T, k0=k0, dt=dt, obs_t=torch.tensor([o[0] for o in obs]),
-                obs_x=torch.stack([o[1] for o in obs]), obs_u=torch.stack([o[2] for o in obs]),
+    return dict(N=N, nu=nu, T=T, k0=k0, urms=urms, t0=t0, dt=dt,
+                obs_t=torch.tensor([o[0] for o in obs]), obs_x=torch.stack([o[1] for o in obs]),
+                obs_u=torch.stack([o[2] for o in obs]),
                 eval=ev, snapshots=snaps, seconds=time.perf_counter() - tic)
 
 
@@ -296,6 +305,9 @@ def spatial_degrees(basis, F):
     omega - curl u and div omega can vanish exactly."""
     if basis == 'cubic':
         return [(3, 3, 3)] * F
+    if F not in (3, 7):
+        raise ValueError(f"basis 'compatible' needs the fields u (F = 3) or u, omega, P "
+                         f'(F = 7), got F = {F}')
     edge = [tuple(2 if d == i else 3 for d in range(3)) for i in range(3)]
     face = [tuple(3 if d == i else 2 for d in range(3)) for i in range(3)]
     return (edge + face + [(3, 3, 3)])[:F]
@@ -331,21 +343,22 @@ class Splines:
         self.h, self.ht = 2 * math.pi / n, T / nt
         kx, kt = knot_vectors(n, nt, 2 * math.pi, T)
         self.knots = (kx, kx, kx, kt)
+        self.shape = (n, n, n, nt)              # cells per dimension
         self.extents = (n, n, n, nt + 3)
         self._ops = {}
         if basis == 'cubic':                    # one set of operators for every field
             self.ops = {o: self.op(o, (3, 3, 3)) for o in 'vxyzt'}
 
     def op(self, o, deg):
-        """Operator o ('v', 'x', 'y', 'z' or 't', or a pair of them: their
-        product's pieces) on fields of spatial degrees deg."""
+        """Operator o on fields of spatial degrees deg: 'v' (the value), a
+        derivative named by its variables ('x', 't', 'xx', 'xy', ...), or a
+        pair of operators (their product's pieces)."""
         if (o, deg) not in self._ops:
             if isinstance(o, tuple):
                 op = self.op(o[0], deg).times(self.op(o[1], deg))
             else:
                 pieces = [PIECES[p] for p in deg] + [CUBIC]
-                d = 'xyzt'.find(o)
-                if d >= 0:
+                for d in ('xyzt'.index(v) for v in o if v != 'v'):
                     pieces[d] = derivative(pieces[d], 1, self.h if d < 3 else self.ht)
                 op = Op(pieces, self.knots, self.dev, self.dtype)
                 assert tuple(b.extent for b in op.bases) == self.extents
@@ -383,13 +396,19 @@ class Splines:
         iv, fr = torchpoly.encode(self.knots, torch.cat([x, t[:, None]], 1).double())
         return iv, fr.to(self.dtype)
 
-    def gauss(self, g=2):
+    def span(self, d):
+        """The interval dimension d covers."""
+        return (0.0, 2 * math.pi) if d < 3 else (0.0, self.T)
+
+    def gauss(self, g=2, cells=None):
         """g^4 Gauss-Legendre points per cell, cell by cell: interval, frac and
-        the square root of the quadrature weight."""
+        the square root of the quadrature weight. cells (m, 4): the cells
+        (default all)."""
         s, w = np.polynomial.legendre.leggauss(g)
         s, w = (s + 1) / 2, w / 2
-        cells = np.stack(np.meshgrid(*[np.arange(self.n)] * 3, np.arange(self.nt),
-                                     indexing='ij'), -1).reshape(-1, 4)
+        if cells is None:
+            cells = np.stack(np.meshgrid(*[np.arange(k) for k in self.shape], indexing='ij'),
+                             -1).reshape(-1, 4)
         sub = np.stack(np.meshgrid(*[np.arange(g)] * 4, indexing='ij'), -1).reshape(-1, 4)
         iv = torch.tensor(cells, dtype=torch.int32, device=self.dev).repeat_interleave(len(sub), 0)
         fr = torch.tensor(s[sub], dtype=self.dtype, device=self.dev).repeat(len(cells), 1)
@@ -416,8 +435,7 @@ class Splines:
         function when the knots nest): per dimension and degree, a matrix found
         by least squares at sample points, applied by tensordot."""
         rng = np.random.default_rng(0)
-        xs = [torch.tensor(rng.uniform(0, 2 * math.pi if d < 3 else self.T, 8 * self.extents[d]))
-              for d in range(4)]
+        xs = [torch.tensor(rng.uniform(*self.span(d), 8 * self.extents[d])) for d in range(4)]
         R, out = {}, []
         for f, deg in self.groups(c.shape[-2]):
             g = c[..., f, :]
@@ -436,33 +454,64 @@ class Splines:
 class Block:
     """Rows fn(features, aux) at points (interval, frac), features[o] = the
     operator o of the splines at the points (m, F, S); aux holds per-point
-    tensors (first dimension the points)."""
+    tensors (first dimension the points). fn is pointwise, so everything runs
+    over chunks of `chunk` points: the temporaries are one chunk's, and only
+    the features at the linearization point (and fn's vjp) are kept."""
 
     def __init__(self, sp, iv, fr, ops, fn, aux, chunk=1 << 20):
         self.sp, self.iv, self.fr, self.ops, self.fn, self.aux = sp, iv, fr, ops, fn, aux
         self.chunk = chunk
 
-    def features(self, c):
-        return {o: self.sp.apply(o, self.iv, self.fr, c) for o in self.ops}
+    def chunks(self):
+        """(slice, fn on the slice's aux) per chunk."""
+        m = self.iv.shape[0]
+        for s0 in range(0, m, self.chunk):
+            s = slice(s0, min(m, s0 + self.chunk))
+            aux = {k: v[s] for k, v in self.aux.items()}
+            yield s, lambda F, aux=aux: self.fn(F, aux)
+
+    def features(self, c, s=slice(None)):
+        return {o: self.sp.apply(o, self.iv[s], self.fr[s], c) for o in self.ops}
 
     def rows(self, c):
-        return self.fn(self.features(c), self.aux)
+        return torch.cat([fn(self.features(c, s)) for s, fn in self.chunks()])
+
+    def sqnorm(self, c):
+        """sum r^2 per scenario, (S,)."""
+        out = 0.0
+        for s, fn in self.chunks():
+            r = fn(self.features(c, s))
+            out = out + r.square().sum(tuple(range(r.dim() - 1)))
+        return out
 
     def linearize(self, c):
-        """The rows at c; keeps the features and fn's vjp for jvp / vjp_ / diag_."""
-        self.F = self.features(c)
-        r, self._vjp = torch.func.vjp(lambda F: self.fn(F, self.aux), self.F)
-        return r
+        """The rows at c; keeps the features and fn's vjp per chunk for jvp /
+        vjp_ / normal_ / diag_."""
+        self.F, self._vjp, r = [], [], []
+        for s, fn in self.chunks():
+            F = self.features(c, s)
+            rc, vjp = torch.func.vjp(fn, F)
+            self.F.append(F), self._vjp.append(vjp), r.append(rc)
+        return torch.cat(r)
 
     def jvp(self, v):
         """J v = fn'(F)[Phi v]."""
-        return torch.func.jvp(lambda F: self.fn(F, self.aux), (self.F,), (self.features(v),))[1]
+        return torch.cat([torch.func.jvp(fn, (F,), (self.features(v, s),))[1]
+                          for (s, fn), F in zip(self.chunks(), self.F)])
 
     def vjp_(self, w, out):
         """out += J^T w = sum_o Phi_o^T (fn'(F)^T w)_o, in place."""
-        g, = self._vjp(w)
+        for (s, _), vjp in zip(self.chunks(), self._vjp):
+            self._scatter(s, vjp(w[s])[0], out)
+
+    def normal_(self, v, out):
+        """out += J^T J v, chunk by chunk."""
+        for (s, fn), F, vjp in zip(self.chunks(), self.F, self._vjp):
+            self._scatter(s, vjp(torch.func.jvp(fn, (F,), (self.features(v, s),))[1])[0], out)
+
+    def _scatter(self, s, g, out):
         for o, d in g.items():
-            self.sp.adjoint_(o, self.iv, self.fr, d, out)
+            self.sp.adjoint_(o, self.iv[s], self.fr[s], d, out)
 
     def diag_(self, out):
         """out += diag(J^T J), exact: per point, fn's Jacobian columns k_o for
@@ -471,11 +520,7 @@ class Block:
         F_, S = out.shape[-2:]
         ops = list(self.ops)
         pairs = [(a, b) for i, a in enumerate(ops) for b in ops[i:]]
-        for s0 in range(0, self.iv.shape[0], self.chunk):
-            s = slice(s0, min(self.iv.shape[0], s0 + self.chunk))
-            Fc = {o: f[s] for o, f in self.F.items()}
-            aux = {k: v[s] for k, v in self.aux.items()}
-            fn = lambda F: self.fn(F, aux)  # noqa: E731
+        for (s, fn), Fc in zip(self.chunks(), self.F):
             K = {pq: torch.zeros(s.stop - s.start, F_, S, dtype=out.dtype, device=out.device)
                  for pq in pairs}
             for f in range(F_):
@@ -503,8 +548,7 @@ class Problem:
         dims = tuple(range(c.dim() - 1))
         obj = 0.5 * self.eps * c.square().sum(dims)
         for b in self.blocks:
-            r = b.rows(c)
-            obj = obj + 0.5 * r.square().sum(tuple(range(r.dim() - 1)))
+            obj = obj + 0.5 * b.sqnorm(c)
         return obj
 
     def linearize(self, c):
@@ -522,7 +566,7 @@ class Problem:
     def normal(self, v):
         out = self.eps * v.contiguous()
         for b in self.blocks:
-            b.vjp_(b.jvp(v), out)
+            b.normal_(v, out)
         return out
 
     def diag(self):
@@ -584,14 +628,16 @@ def div(F, first):
     return F['x'][:, first] + F['y'][:, first + 1] + F['z'][:, first + 2]
 
 
-def navier_stokes(nu, lam, div_omega=0.3):
+def navier_stokes(nu, lam, div_omega=0.3, vorticity=1.0):
     """Momentum, vorticity, mass and div omega rows (m, 8, S) at quadrature
-    points, times sqrt(lam) and the square root of the quadrature weight."""
+    points, times sqrt(lam) and the square root of the quadrature weight; the
+    vorticity rows omega - curl u also times vorticity (beta: the larger, the
+    closer omega is held to curl u)."""
     def fn(F, aux):
         u, w = F['v'][:, U], F['v'][:, W]
         grad_P = torch.stack([F['x'][:, PB], F['y'][:, PB], F['z'][:, PB]], 1)
         momentum = F['t'][:, U] + torch.cross(w, u, dim=1) + grad_P + nu * curl(F, 3)
-        r = torch.cat([momentum, w - curl(F, 0), div(F, 0)[:, None],
+        r = torch.cat([momentum, vorticity * (w - curl(F, 0)), div(F, 0)[:, None],
                        div_omega * div(F, 3)[:, None]], 1)
         return r * (math.sqrt(lam) * aux['sw'])[:, None, None]
     return fn
@@ -689,14 +735,18 @@ def quadrature(sp, ops, fn):
     return Block(sp, iv, fr, ops, fn, dict(sw=sw))
 
 
-def solve(case, levels, F, S, rows, log, basis='cubic', **gn):
+def solve(case, levels, F, S, rows, log, basis='cubic', space=None, problem=Problem, **gn):
     """Coarse to fine: Gauss-Newton on each level from the previous level's
-    solution, refined. rows(sp) gives the non-data block on a level; gn goes
-    to Problem.gauss_newton."""
+    solution, refined. rows(sp) gives the non-data block on a level (or a
+    list of blocks); space(n, nt) makes a level's splines (default Splines on
+    the periodic box) and problem its Problem; gn goes to
+    Problem.gauss_newton."""
     c, prev, out = None, None, []
     for n, nt in levels:
-        sp = Splines(n, nt, case.T, case.dev, case.dtype, basis)
-        prob = Problem(sp, [case.data_block(sp, S), rows(sp)], F, S)
+        sp = space(n, nt) if space else Splines(n, nt, case.T, case.dev, case.dtype, basis)
+        extra = rows(sp)
+        prob = problem(sp, [case.data_block(sp, S)] + (extra if isinstance(extra, list)
+                                                       else [extra]), F, S)
         c = sp.zeros(F, S) if prev is None else sp.prolong(c, prev)
         sync(case.dev)
         tic = time.perf_counter()
