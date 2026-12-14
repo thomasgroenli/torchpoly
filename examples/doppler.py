@@ -14,17 +14,17 @@ along the beam towards the apex,
 and nothing else: the two transverse components are never observed. The
 truth at the gates comes from a cubic B-spline interpolant of the spectral
 field on 128^3 cells (exact at its grid points, built by FFT), evaluated by
-torchpoly. Scenarios (the channels of one solve) share the frames and one
-noise draw:
+torchpoly. The scenarios (--scenarios; one recording, 'clutter 20 %', by
+default) are the channels of one solve, and share the frames and one noise
+draw:
 
     clean         sigma = 0.02 everywhere
     degraded      sigma growing with depth, 0.02 (1 + 2 (r / 5)^2), and five
                   times that in patches (the top 8 % of a smooth random field
                   over beams, gates and frames)
-    clutter 10 %  degraded, and every reading whose radial velocity is below
-                  10 % of its rms lost (the clutter filter is a high-pass on
+    clutter q %   degraded, and every reading whose radial velocity is below
+                  q % of its rms lost (the clutter filter is a high-pass on
                   the radial velocity)
-    clutter 20 %  the same at 20 %
 
 The dropouts follow the flow: they fall where it is slow or crosses the beam,
 where the transverse component dominates. The fit knows each reading's noise
@@ -60,6 +60,7 @@ import argparse
 import json
 import math
 import os
+import re
 import time
 
 import numpy as np
@@ -71,7 +72,26 @@ from navier_stokes import PB, U, W
 from spacetime import CUBIC
 
 SECOND_ORDER_OPS = ('v', 'x', 'y', 'z', 't', 'xx', 'yy', 'zz')
-SCENARIOS = ('clean', 'degraded', 'clutter 10 %', 'clutter 20 %')
+SCENARIOS = ('clutter 20 %',)                  # the default: one realistic recording
+
+
+def scenario(name):
+    """A scenario's name: 'clean', 'degraded' or 'clutter <q> %' (also
+    'clutter<q>')."""
+    m = re.fullmatch(r'clutter\s*(\d+(?:\.\d+)?)\s*%?', name.strip())
+    if m:
+        return f'clutter {m.group(1)} %'
+    if name.strip() in ('clean', 'degraded'):
+        return name.strip()
+    raise ValueError(f"a scenario is 'clean', 'degraded' or 'clutter <q> %', not {name!r}")
+
+
+def add_scenarios(ap):
+    """The --scenarios option."""
+    ap.add_argument('--scenarios', type=scenario, nargs='+', default=list(SCENARIOS),
+                    metavar='NAME', help="the recordings fitted, as channels of one solve: "
+                    "clean, degraded or clutter<q> (q %% of the radial rms lost); default "
+                    "clutter20")
 
 
 # ---------------------------------------------------------------------------
@@ -106,14 +126,15 @@ def cubic_bases(M, dev):
 
 
 class Doppler:
-    """The truth, the sector's readings for every scenario, and errors
+    """The truth, the sector's readings for each scenario, and errors
     against the truth inside the sector. Duck-types navier_stokes.Case for
     navier_stokes.solve and best_fit (T, dev, dtype, truth, data_block)."""
 
     def __init__(self, dev, dtype, sigma=0.02, seed=0, opening=75.0, depth=(0.25, 5.0),
-                 beams=48, gates=64, patch=5.0, patch_fraction=0.08, clutter=(0.1, 0.2),
+                 beams=48, gates=64, patch=5.0, patch_fraction=0.08, scenarios=SCENARIOS,
                  frame_dt=0.05, scan='instant', mla=(1, 1), timing='true', log=print):
         self.dev, self.dtype = dev, dtype
+        self.scenarios = tuple(scenario(s) for s in scenarios)
         self.fine = None                        # the finest grid's cells, for data_block
         self.truth = tr = self.simulate(seed)
         self.T, self.nu, N = tr['T'], tr['nu'], tr['N']
@@ -217,15 +238,17 @@ class Doppler:
         degraded = deep * torch.where(patches, patch, 1.0)
         keep = self.kept(x).expand_as(vr)                 # the gates read (all, or the blood's)
         rms = float(vr[keep].square().mean().sqrt())
-        sig = [torch.full_like(vr, sigma)] + [degraded] * (1 + len(clutter))
-        lost = [torch.zeros_like(vr, dtype=torch.bool)] * 2 + [vr.abs() < q * rms for q in clutter]
+        sig, lost = [], []
+        for name in self.scenarios:
+            sig.append(torch.full_like(vr, sigma) if name == 'clean' else degraded)
+            lost.append(vr.abs() < float(name.split()[1]) / 100 * rms if name.startswith('clutter')
+                        else torch.zeros_like(vr, dtype=torch.bool))
         self.y = torch.stack([vr + s * xi for s in sig], -1)[keep].to(dtype)
         self.w = torch.stack([torch.where(lo, 0.0, 1 / s) for s, lo in zip(sig, lost)],
                              -1)[keep].to(dtype)
         self.x = x.expand(K, *x.shape)[keep]
         self.t = told[..., None].expand(*vr.shape)[keep].contiguous()
         self.n = n.expand(K, *n.shape)[keep].to(dtype)
-        self.scenarios = SCENARIOS[:len(sig)]
         self.sizes = dict(frames=K, frame_dt=frame_dt, scan=scan, mla=list(mla), timing=timing,
                           timing_error=timing_error, rerun_drift=drift,
                           beams=beams, gates=gates, readings=int(keep.sum()),
@@ -438,6 +461,7 @@ def main():
     ap.add_argument('--alpha2', type=float, nargs='+', default=[10.0, 100.0, 1000.0],
                     help='smoothing weights swept by the continuity fit')
     ap.add_argument('--sigma', type=float, default=0.02, help='velocity noise')
+    add_scenarios(ap)
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--frame-dt', type=float, default=0.05, help='time between frames')
     ap.add_argument('--scan', choices=('instant', 'rolling'), default='instant',
@@ -465,7 +489,7 @@ def main():
 
     case = Doppler(dev, dtype, args.sigma, args.seed, beams=args.beams, gates=args.gates,
                    frame_dt=args.frame_dt, scan=args.scan, mla=tuple(args.mla),
-                   timing=args.timing, log=log)
+                   timing=args.timing, scenarios=args.scenarios, log=log)
     if args.thin:
         case.fine = args.n ** 3 * args.nt
     sz = case.sizes

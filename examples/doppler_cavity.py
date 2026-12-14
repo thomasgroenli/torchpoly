@@ -20,7 +20,8 @@ eta / 4 and 4 % at eta / 16; the slip shows in the fit's errors throughout the
 cavity. The initial field is navier_stokes's random one, masked to the cavity
 and projected (k0 = 2.5, rms 2), and is spun up for 0.5.
 
-The readings are doppler.py's, at the gates inside the cavity (the blood).
+The readings are doppler.py's, at the gates inside the cavity (the blood):
+one recording, 'clutter 20 %', unless --scenarios names others.
 
 The fit uses cubic B-splines on the cavity's bounding box, not periodic. A
 level has h = 2 pi / n and an even number of cells per side, and the knots
@@ -404,6 +405,7 @@ def main():
     ap.add_argument('--gauge', action=argparse.BooleanOptionalAction, default=True,
                     help="fix the pressure's level (else only eps holds it)")
     ap.add_argument('--sigma', type=float, default=0.02, help='velocity noise')
+    dp.add_scenarios(ap)
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--frame-dt', type=float, default=0.4, help='time between volumes')
     ap.add_argument('--beams', type=int, default=48, help='beams per steering angle')
@@ -426,7 +428,7 @@ def main():
 
     case = Cavity(dev, dtype, sigma=args.sigma, seed=args.seed, beams=args.beams,
                   gates=args.gates, frame_dt=args.frame_dt, scan='instant', mask=args.truth_wall,
-                  dt=args.truth_dt, cache=args.truth_cache, log=log)
+                  dt=args.truth_dt, cache=args.truth_cache, scenarios=args.scenarios, log=log)
     sp = case.space(args.n, args.nt)
     if args.thin:
         case.fine = math.prod(sp.shape)
