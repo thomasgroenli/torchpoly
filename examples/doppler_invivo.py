@@ -1,0 +1,415 @@
+"""The first in vivo fit: doppler2d.py's method on a 2D colour-flow recording
+with an annotated left-ventricular contour (echolab's "ECHO Scientific
+Dataset" HDF5 and its scene).
+
+The readings. The colour flow's lag-one autocorrelation r1 and power r0 (the
+'cfi' source: clutter-filtered IQ, 7 pairs per packet) are averaged in
+blocks of --gates x --beams samples (complex averaging, so aliasing does not
+bias it), and each block gives one reading at its centre:
+
+    y = V arg(r1) / pi        towards the probe, aliased into (-V, V]
+    rho = |r1| / r0           the coherence
+    sigma = V / pi * sqrt((1 - rho^2) / (2 N rho^2)), at least --sigma-min
+
+(Kasai's phase variance for N = --pairs independent pairs; the blocks'
+samples are correlated, so N stays the packet's). Blocks with rho below
+--rho-min are lost. Only blocks inside the contour at their frame's time are
+read. Each frame is taken as read at once, at its time stamp.
+
+The cavity (Contour): the annotated nodes, linear in time between keyframes,
+joined by a closed uniform Catmull-Rom curve; the open segments (the mitral
+orifice) are straight chords with no wall rows. The wall rows hold the
+blood's normal velocity to the wall's (no penetration); the physics rows sit
+at the Gauss points inside the cavity at their own time.
+
+Validation without a truth: --holdout K J withholds the frames k with
+k % K == J and reports their chi^2 / n (the wrapped misfit) for each lam.
+
+Units: cm and 10 ms (velocity m/s, pressure rho (1 m/s)^2 = 7.95 mmHg);
+time 0 is the window's first frame.
+
+    python examples/doppler_invivo.py --h5 REC.echo.h5 --scene REC.echolab \\
+        --device cuda:0 --out invivo
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import time
+
+import h5py
+import numpy as np
+import torch
+
+import doppler2d as d2
+import navier_stokes as ns
+
+
+def load(h5_path, scene_path, domain='LV cavity'):
+    """The colour flow (r0, r1 (frames, gates, beams), times (s), ranges and
+    angles, apex (x, z), all in metres and seconds), the ECG and the contour
+    (keyframe times, nodes (keyframes, nodes, 2) in probe x-z metres, open
+    segments, apex node)."""
+    out = {}
+    with h5py.File(h5_path, 'r') as S:
+        g = S['sources/cfi']
+        geo = g['geometry']
+        assert geo.attrs['type'] == 'polar' and geo.attrs['unit'] == 'm'
+        assert np.allclose(geo['pose/direction'][()], np.eye(3)), 'a rotated pose'
+        origin = geo['pose/origin'][()]
+        out.update(r0=g['r0'][()], r1=g['r1'][()], t=g['time'][()],
+                   ranges=geo['coordinates/radial'][()], angles=geo['coordinates/azimuth'][()],
+                   apex=np.array([origin[0], origin[2]]),
+                   vnyq=float(g['calibration'].attrs['v_nyquist']),
+                   pairs=len(g['parameters/processing/pairs']))
+        out['ecg_t'], out['ecg'] = S['sources/ge_ecg_2/time'][()], S['sources/ge_ecg_2/data'][()]
+    with open(scene_path) as fh:
+        scene = json.load(fh)
+    ann = scene['datasets'][0]['domains']['annotations']
+    assert ann['coordinates'] == 'probe-xz-m' and ann['timeUnit'] == 's'
+    dom = next(d for d in ann['domains'] if d['name'] == domain)
+    kf = sorted(dom['keyframes'], key=lambda k: k['time'])
+    opens = {tuple(k.get('openSegments', [])) for k in kf}
+    assert len(opens) == 1, 'open segments that change between keyframes'
+    out.update(kf_t=np.array([k['time'] for k in kf]), kf_nodes=np.array([k['nodes'] for k in kf]),
+               open_segments=list(opens.pop()), apex_node=dom.get('cardiac', {}).get('apex'))
+    return out
+
+
+def r_peaks(t, ecg, gap=0.3):
+    """R peaks: local maxima above 60 % of the ECG's range, at least gap s apart."""
+    e = (ecg - np.median(ecg)) / (np.max(ecg) - np.median(ecg))
+    idx = [i for i in range(1, len(e) - 1) if e[i] > 0.6 and e[i] >= e[i - 1] and e[i] >= e[i + 1]]
+    out = []
+    for i in idx:
+        if out and t[i] - t[out[-1]] < gap:
+            if e[i] > e[out[-1]]:
+                out[-1] = i
+        else:
+            out.append(i)
+    return t[out]
+
+
+# ---------------------------------------------------------------------------
+# The cavity.
+# ---------------------------------------------------------------------------
+
+def catmull_rom(u):
+    """Uniform Catmull-Rom weights of the four control points at u (m,): (m, 4)."""
+    u2, u3 = u * u, u * u * u
+    return 0.5 * torch.stack([-u3 + 2 * u2 - u, 3 * u3 - 5 * u2 + 2, -3 * u3 + 4 * u2 + u,
+                              u3 - u2], -1)
+
+
+def catmull_rom_d(u):
+    """Their derivatives in u."""
+    u2 = u * u
+    return 0.5 * torch.stack([-3 * u2 + 4 * u - 1, 9 * u2 - 10 * u, -9 * u2 + 8 * u + 1,
+                              3 * u2 - 2 * u], -1)
+
+
+class Contour:
+    """A moving cavity: nodes (keyframes, n, 2) at keyframe times, linear in time
+    between them (held outside), joined by a closed uniform Catmull-Rom curve,
+    segment i from node i to node i + 1; the open segments are straight chords
+    and carry no wall. Lengths in cm, times in 10 ms from t0 (both given in
+    metres and seconds)."""
+
+    static = False
+
+    def __init__(self, kf_t, kf_nodes, open_segments, t0, window, dev, per_segment=16):
+        f64 = dict(dtype=torch.float64, device=dev)
+        self.kt_np = (np.asarray(kf_t, dtype=np.float64) - t0) * 100
+        self.P = torch.tensor(np.asarray(kf_nodes) * 100, **f64)
+        self.n = self.P.shape[1]
+        self.open = set(int(s) for s in open_segments)
+        self.window, self.dev, self.per = window, dev, per_segment
+        u = torch.arange(per_segment, **f64) / per_segment
+        self.Wp, self.Wd = catmull_rom(u), catmull_rom_d(u)
+        i = torch.arange(self.n, device=dev)
+        self.ctrl = torch.stack([(i - 1) % self.n, i, (i + 1) % self.n, (i + 2) % self.n], 1)
+        self.lin = torch.stack([1 - u, u], 1)
+
+    def nodes(self, t):
+        """Node positions and velocities (n, 2) at time t (a number)."""
+        kt = self.kt_np
+        j = int(np.clip(np.searchsorted(kt, t) - 1, 0, len(kt) - 2))
+        a = (t - kt[j]) / (kt[j + 1] - kt[j])
+        v = (self.P[j + 1] - self.P[j]) / (kt[j + 1] - kt[j])
+        if a < 0 or a > 1:
+            return self.P[0 if a < 0 else -1], torch.zeros_like(v)
+        return self.P[j] + (t - kt[j]) * v, v
+
+    def _points(self, P, u_w, u_l):
+        """Points per segment (n, k, 2) from nodes P with weights u_w (curve) and u_l
+        (chord), the open segments straight."""
+        curve = torch.einsum('kc,ncd->nkd', u_w, P[self.ctrl])
+        chord = torch.einsum('kc,ncd->nkd', u_l, P[self.ctrl[:, 1:3]])
+        is_open = torch.tensor([i in self.open for i in range(self.n)], device=self.dev)
+        return torch.where(is_open[:, None, None], chord, curve)
+
+    def polygon(self, t):
+        """The closed curve at time t, as a polygon (n * per_segment, 2)."""
+        P, _ = self.nodes(t)
+        return self._points(P, self.Wp, self.lin).reshape(-1, 2)
+
+    def _by_time(self, x, t, fn):
+        if t is None or not torch.is_tensor(t):
+            return fn(x, self.polygon(0.0 if t is None else float(t)))
+        out = torch.empty(x.shape[0], dtype=torch.float64, device=x.device)
+        ts, inv = torch.unique(t, return_inverse=True)
+        for k, tk in enumerate(ts.tolist()):
+            sel = inv == k
+            out[sel] = fn(x[sel], self.polygon(tk)).double()
+        return out
+
+    @staticmethod
+    def _inside(x, poly):
+        a, b = poly, torch.roll(poly, -1, 0)
+        px, pz = x[:, :1], x[:, 1:]
+        cross = (a[:, 1] > pz) != (b[:, 1] > pz)
+        xc = a[:, 0] + (b[:, 0] - a[:, 0]) * (pz - a[:, 1]) / torch.where(
+            b[:, 1] != a[:, 1], b[:, 1] - a[:, 1], 1.0)
+        return ((cross & (px < xc)).sum(1) % 2 == 1)
+
+    @staticmethod
+    def _distance(x, poly):
+        a, b = poly, torch.roll(poly, -1, 0)
+        ab = b - a
+        s = (((x[:, None] - a) * ab).sum(-1) / (ab * ab).sum(-1)).clamp(0, 1)
+        return (x[:, None] - (a + s[..., None] * ab)).norm(dim=-1).min(1).values
+
+    def inside(self, x, t=None):
+        return self._by_time(x, t, self._inside).bool()
+
+    def level(self, x, t=None):
+        def fn(x, poly):
+            d = self._distance(x, poly)
+            return torch.where(self._inside(x, poly), -d, d)
+        return self._by_time(x, t, fn)
+
+    def bounds(self):
+        ts = np.linspace(0, self.window, 101)
+        P = torch.cat([self.polygon(float(t)) for t in ts])
+        return P.min(0).values.tolist(), P.max(0).values.tolist()
+
+    def area(self, t):
+        p = self.polygon(t)
+        q = torch.roll(p, -1, 0)
+        return float(0.5 * (p[:, 0] * q[:, 1] - q[:, 0] * p[:, 1]).sum())
+
+    def wall(self, spacing, t):
+        """Points about `spacing` apart, equal in arc length along the wall (the
+        segments not open), at time t: x (m, 2), outward normals, lengths dl
+        (m,), the wall's velocity (m, 2)."""
+        P, V = self.nodes(t)
+        k = 64
+        u = torch.arange(k + 1, dtype=torch.float64, device=self.dev) / k
+        segs = [i for i in range(self.n) if i not in self.open]
+        # Walk the wall from the segment after an open one (one wall run when one
+        # segment is open).
+        start = (max(self.open) + 1) % self.n if self.open else 0
+        segs = sorted(segs, key=lambda i: (i - start) % self.n)
+        W = catmull_rom(u)
+        pts = torch.einsum('kc,ncd->nkd', W, P[self.ctrl[segs]])              # (s, k + 1, 2)
+        seg_len = (pts[:, 1:] - pts[:, :-1]).norm(dim=-1)                    # (s, k)
+        cum = torch.cat([torch.zeros(1, dtype=torch.float64, device=self.dev),
+                         seg_len.reshape(-1).cumsum(0)])
+        L = float(cum[-1])
+        m = max(1, math.ceil(L / spacing))
+        s = (torch.arange(m, dtype=torch.float64, device=self.dev) + 0.5) * (L / m)
+        j = torch.clamp(torch.searchsorted(cum, s) - 1, 0, seg_len.numel() - 1)
+        frac = (s - cum[j]) / seg_len.reshape(-1)[j]
+        si, ui = j // k, (j % k + frac) / k
+        ctrl = self.ctrl[torch.tensor(segs, device=self.dev)[si]]          # (m, 4)
+        w, wd = catmull_rom(ui), catmull_rom_d(ui)
+        x = (w[..., None] * P[ctrl]).sum(1)
+        tan = (wd[..., None] * P[ctrl]).sum(1)
+        vel = (w[..., None] * V[ctrl]).sum(1)
+        tan = tan / tan.norm(dim=1, keepdim=True)
+        sign = 1.0 if self.area(t) > 0 else -1.0                             # counter-clockwise: right
+        nrm = sign * torch.stack([tan[:, 1], -tan[:, 0]], 1)
+        return x, nrm, torch.full((m,), L / m, dtype=torch.float64, device=self.dev), vel
+
+
+# ---------------------------------------------------------------------------
+# Readings.
+# ---------------------------------------------------------------------------
+
+def readings(data, contour, frames, t0, dev, dtype, gates=4, beams=4, rho_min=0.3,
+             sigma_min=0.02, pairs=None, window=None, loss='chord'):
+    """Block-averaged readings inside the contour in the given frames: a
+    doppler2d.Readings (one channel, aliased at V) and per reading its frame,
+    coherence and power."""
+    V = data['vnyq']
+    N = pairs or data['pairs']
+    R, A = data['r0'].shape[1:]
+    R, A = R // gates * gates, A // beams * beams
+    rr = data['ranges'][:R].reshape(-1, gates).mean(1)
+    aa = data['angles'][:A].reshape(-1, beams).mean(1)
+    rg, ag = np.meshgrid(rr, aa, indexing='ij')
+    x = np.stack([data['apex'][0] + rg * np.sin(ag), data['apex'][1] + rg * np.cos(ag)], -1) * 100
+    n = -np.stack([np.sin(ag), np.cos(ag)], -1)
+    f64 = dict(dtype=torch.float64, device=dev)
+    xs = torch.tensor(x.reshape(-1, 2), **f64)
+    nn = torch.tensor(n.reshape(-1, 2), **f64)
+    out = dict(x=[], t=[], n=[], y=[], w=[], frame=[], rho=[], power=[])
+    for k in frames:
+        t = (data['t'][k] - t0) * 100
+        r1 = data['r1'][k, :R, :A].reshape(R // gates, gates, A // beams, beams).mean((1, 3))
+        r0 = data['r0'][k, :R, :A].reshape(R // gates, gates, A // beams, beams).mean((1, 3))
+        rho = np.abs(r1) / np.maximum(r0, 1e-30)
+        y = V * np.angle(r1) / np.pi
+        sig = V / np.pi * np.sqrt((1 - np.minimum(rho, 0.999) ** 2) / (2 * N * np.maximum(rho, 1e-3) ** 2))
+        sig = np.maximum(sig, sigma_min)
+        ins = contour.inside(xs, torch.full((xs.shape[0],), t, **f64)).cpu().numpy()
+        keep = ins & (rho.reshape(-1) >= rho_min)
+        m = int(keep.sum())
+        out['x'].append(xs[torch.tensor(keep, device=dev)])
+        out['n'].append(nn[torch.tensor(keep, device=dev)])
+        out['t'].append(torch.full((m,), t, **f64))
+        out['y'].append(y.reshape(-1)[keep])
+        out['w'].append(1 / sig.reshape(-1)[keep])
+        out['frame'].append(np.full(m, k))
+        out['rho'].append(rho.reshape(-1)[keep])
+        out['power'].append(r0.reshape(-1)[keep])
+        out.setdefault('inside', []).append(int(ins.sum()))
+    cat = lambda v: torch.cat(v) if torch.is_tensor(v[0]) else torch.tensor(np.concatenate(v), **f64)  # noqa: E731,E501
+    rd = d2.Readings(cat(out['x']), cat(out['t']), cat(out['n']), cat(out['y'])[:, None],
+                     cat(out['w'])[:, None], [V], dtype, loss)
+    info = dict(frame=np.concatenate(out['frame']), rho=np.concatenate(out['rho']),
+                power=np.concatenate(out['power']), inside=out['inside'])
+    return rd, info
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--h5', required=True)
+    ap.add_argument('--scene', required=True)
+    ap.add_argument('--device', default='cuda:0' if torch.cuda.is_available() else 'cpu')
+    ap.add_argument('--dtype', choices=('float32', 'float64'), default='float32')
+    ap.add_argument('--out', default='invivo')
+    ap.add_argument('--beat', type=int, default=0,
+                    help='fit the frames between R peaks beat and beat + 1 (-1: all frames)')
+    ap.add_argument('--h', type=float, default=0.2, help='cell size (cm), the fine level')
+    ap.add_argument('--ht', type=float, default=0.6, help='time cell (10 ms), the fine level')
+    ap.add_argument('--ladder', type=d2.ladder_arg, nargs='+', default=[(2, 2)], metavar='S:T',
+                    help="the coarse levels, coarsest first: each's space and time factors "
+                         'over the fine level')
+    ap.add_argument('--multiple', type=d2.ladder_arg, default=None, metavar='S:T',
+                    help="round the fine level's counts up to multiples of these")
+    ap.add_argument('--e-frames', type=int, nargs='+', default=[15, 16, 17, 34, 35, 36],
+                    help='the E-wave frames, where the readings alias')
+    ap.add_argument('--lam', type=float, nargs='+', default=[1e5])
+    ap.add_argument('--mu', type=float, nargs='+', default=[1e5])
+    ap.add_argument('--wall', choices=('no-penetration', 'no-slip'), default='no-penetration')
+    ap.add_argument('--physics-reach', type=float, default=0.0)
+    ap.add_argument('--nu', type=float, default=d2.NU_BLOOD, help='cm^2 per 10 ms')
+    ap.add_argument('--gates', type=int, default=4, help='gates per block')
+    ap.add_argument('--beams', type=int, default=4, help='beams per block')
+    ap.add_argument('--rho-min', type=float, default=0.3)
+    ap.add_argument('--sigma-min', type=float, default=0.02, help='m/s')
+    ap.add_argument('--loss', choices=('chord', 'wrap'), default='chord',
+                    help="the readings' rows (doppler2d.doppler_rows)")
+    ap.add_argument('--holdout', type=int, nargs=2, default=None, metavar=('K', 'J'))
+    ap.add_argument('--thin', action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument('--cg-max', type=int, default=100)
+    ap.add_argument('--forcing', type=float, default=0.1)
+    ap.add_argument('--rtol', type=float, default=3e-3)
+    ap.add_argument('--steps', type=int, default=12)
+    args = ap.parse_args()
+    dev, dtype = torch.device(args.device), getattr(torch, args.dtype)
+    os.makedirs(args.out, exist_ok=True)
+    log = lambda m: print(m, flush=True)  # noqa: E731
+    gn = dict(cg_max=args.cg_max, forcing=args.forcing, rtol=args.rtol, steps=args.steps)
+
+    data = load(args.h5, args.scene)
+    peaks = r_peaks(data['ecg_t'], data['ecg'])
+    ft = data['t']
+    if args.beat < 0:
+        frames = list(range(len(ft)))
+    else:
+        a, b = peaks[args.beat], peaks[args.beat + 1]
+        frames = [k for k in range(len(ft)) if a <= ft[k] <= b]
+    t0 = ft[frames[0]]
+    T = (ft[frames[-1]] - t0) * 100
+    contour = Contour(data['kf_t'], data['kf_nodes'], data['open_segments'], t0, T, dev)
+    rd, info = readings(data, contour, frames, t0, dev, dtype, args.gates, args.beams,
+                        args.rho_min, args.sigma_min, loss=args.loss)
+    if args.holdout:
+        K, J = args.holdout
+        rd.held = torch.tensor(np.isin(info['frame'], [f for i, f in enumerate(frames)
+                                                         if i % K == J]), device=dev)
+    sig = 1 / rd.w[:, 0].double()
+    log(f'R peaks {np.round(peaks, 3).tolist()} s; frames {frames[0]}..{frames[-1]} '
+        f'({len(frames)}, {ft[frames[0]]:.3f}..{ft[frames[-1]]:.3f} s, T = {10 * T:.0f} ms)')
+    log(f'readings: {rd.x.shape[0]} ({rd.x.shape[0] / len(frames):.0f} per frame; of the blocks '
+        f'inside the contour {rd.x.shape[0] / sum(info["inside"]):.1%} kept), sigma percentiles '
+        f'10/50/90 {np.percentile(sig.cpu().numpy(), [10, 50, 90]).round(3).tolist()} m/s, '
+        f'|y| > 0.9 V {(rd.y.abs() > 0.9 * data["vnyq"]).double().mean():.1%}'
+        + (f'; {int(rd.held.sum())} held out' if args.holdout else ''))
+    lo, hi = contour.bounds()
+    log(f'cavity: box x {lo[0]:.2f}..{hi[0]:.2f}, z {lo[1]:.2f}..{hi[1]:.2f} cm; area '
+        f'{min(contour.area(t) for t in np.linspace(0, T, 50)):.1f}..'
+        f'{max(contour.area(t) for t in np.linspace(0, T, 50)):.1f} cm^2 (signed)')
+
+    spaces = d2.levels(contour, args.h, args.ht, T, dev, dtype, args.ladder, args.multiple)
+    e_wave = torch.tensor(np.isin(info['frame'], args.e_frames), device=dev)[~rd.held]
+
+    def wraps(sp, c):
+        """The fit's wrap per fitted reading, round((u . n - y) / 2V): the shares
+        of -1 and +1, in the E-wave frames and in all."""
+        k = torch.round((rd.radial(sp, c) - rd.y).double() / (2 * rd.V))[~rd.held, 0]
+        return {where: {str(j): float((k[sel] == j).double().mean()) for j in (-1, 1)}
+                for where, sel in (('E', e_wave), ('all', torch.ones_like(e_wave)))}
+    if args.thin:
+        rd.fine = math.prod(spaces[-1].shape)
+    log('levels: ' + '; '.join(f'{sp.shape} cells, h {sp.h:.3g} cm, ht {10 * sp.ht:.3g} ms'
+                               for sp in spaces))
+    report = dict(args=vars(args), frames=frames, t0=float(t0), T=T, peaks=peaks.tolist(),
+                  readings=int(rd.x.shape[0]), runs={})
+    for lam in args.lam:
+        for mu in args.mu:
+            name = f'lam {lam:g}, mu {mu:g}'
+            log(name)
+
+            def blocks(sp):
+                return [rd.block(sp),
+                        d2.physics(sp, contour, d2.second_order(args.nu, lam), args.physics_reach),
+                        d2.wall(sp, contour, mu, args.wall)]
+            tic = time.perf_counter()
+            lv = d2.solve(spaces, blocks, 3, 1, log, **gn)
+            seconds = time.perf_counter() - tic
+            sp, c = lv[-1]['sp'], lv[-1]['c']
+            chi2 = rd.chi2(lv[-1]['prob'].blocks[0], c)
+            per_level = [wraps(L['sp'], L['c']) for L in lv]
+            for L, w in zip(lv, per_level):
+                log(f'   after {L["sp"].shape}: wrap -1/+1 in the E-wave frames '
+                    f'{w["E"]["-1"]:.2%}/{w["E"]["1"]:.2%}, in all {w["all"]["-1"]:.2%}/'
+                    f'{w["all"]["1"]:.2%}')
+            parts = [float(0.5 * b.sqnorm(c)[0]) for b in lv[-1]['prob'].blocks]
+            objective = float(ns.Problem.objective(lv[-1]['prob'], c)[0])
+            log(f'   objective {objective:.1f} = data {parts[0]:.1f} + physics {parts[1]:.1f} + '
+                f'wall {parts[2]:.1f}')
+            held = rd.held_chi2(sp, c)
+            sizes = [dict(rows=[b.iv.shape[0] for b in L['prob'].blocks]) for L in lv]
+            log(f'   chi2/n {chi2[0]:.3f}' + (f', held-out frames {held[0]:.3f}' if held else '')
+                + f'; {seconds:.0f} s; rows per level (data, physics, wall) '
+                + '; '.join(str(s['rows']) for s in sizes))
+            report['runs'][name] = dict(chi2=chi2, held=held, lam=lam, mu=mu, seconds=seconds,
+                                        objective=objective, parts=parts, wraps=per_level,
+                                        levels=sizes,
+                                        cg=[sum(h['cg'] for h in L['history'][1:]) for L in lv])
+            torch.save(dict(c=c.cpu(), lo=[float(v) for v in sp.lo], cells=list(sp.shape[:2]),
+                            h=float(sp.h), nt=int(sp.nt), T=float(sp.T)),
+                       os.path.join(args.out, name.replace(', ', '_').replace(' ', '-') + '.pt'))
+            with open(os.path.join(args.out, 'report.json'), 'w') as fh:
+                json.dump(report, fh, indent=1)
+
+
+if __name__ == '__main__':
+    main()
