@@ -1,8 +1,10 @@
 """Build the torchpoly extension (torchpoly._C).
 
-Only a C++ compiler is needed: the CUDA kernels are compiled at run time by
-NVRTC (csrc/cuda/kernels.cuh, embedded in the extension). With a CUDA build
-of torch, the CUDA runtime and NVRTC headers and libraries come from
+Needs torch >= 2.13, whose autograd nodes are held by c10::intrusive_ptr
+(csrc/autograd.cpp), and a C++20 compiler (std::atomic_ref in csrc/cpu.cpp),
+but no CUDA compiler: the CUDA kernels are compiled at run time by NVRTC
+(csrc/cuda/kernels.cuh, embedded in the extension). With a CUDA build of
+torch, the CUDA runtime and NVRTC headers and libraries come from
 $CUDA_HOME, or else from the NVIDIA pip wheels torch depends on
 (site-packages/nvidia/cu1x; the runtime's crt headers are in the
 nvidia-cuda-crt wheel). TORCHPOLY_CPU_ONLY=1 builds the CPU kernels alone.
@@ -69,6 +71,10 @@ def embed_sources(out_dir):
             f.write(text)
 
 
+TORCH_MIN = (2, 13)
+if tuple(int(v) for v in torch.__version__.split('+')[0].split('.')[:2]) < TORCH_MIN:
+    sys.exit(f'torchpoly: needs torch >= {TORCH_MIN[0]}.{TORCH_MIN[1]}, found {torch.__version__}')
+
 cpu_only = os.environ.get('TORCHPOLY_CPU_ONLY', '0') not in ('', '0')
 root = None if cpu_only or torch.version.cuda is None else cuda_root()
 if not cpu_only and torch.version.cuda is not None and root is None:
@@ -103,6 +109,6 @@ setup(
     ext_modules=[cpp_extension.CppExtension(
         'torchpoly._C', sources, include_dirs=include_dirs, library_dirs=library_dirs,
         libraries=libraries, define_macros=define_macros,
-        extra_compile_args=['-O3', '-fopenmp'], extra_link_args=extra_link_args)],
+        extra_compile_args=['-std=c++20', '-O3', '-fopenmp'], extra_link_args=extra_link_args)],
     cmdclass={'build_ext': cpp_extension.BuildExtension},
 )

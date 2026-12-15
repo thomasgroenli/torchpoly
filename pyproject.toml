@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=64", "torch"]
+requires = ["setuptools>=64", "torch>=2.13"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Tensor-product piecewise-polynomial operators (forward and adjoint) as PyTorch custom ops, with CPU and CUDA kernels"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = ["torch>=2.4", "numpy"]
+dependencies = ["torch>=2.13", "numpy"]
 
 [tool.setuptools]
 packages = ["torchpoly"]

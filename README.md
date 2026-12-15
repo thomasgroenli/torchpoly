@@ -8,7 +8,7 @@ other's derivative, in forward mode each is its own), traceable by
 `torch.compile`, and capturable in CUDA graphs.
 
 ```sh
-pip install --no-build-isolation -e .     # needs torch and a C++ compiler
+pip install --no-build-isolation -e .     # needs torch >= 2.13 and a C++20 compiler
 ```
 
 The CUDA kernels are compiled at run time with NVRTC, which ships with
