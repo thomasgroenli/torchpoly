@@ -145,7 +145,7 @@ import numpy as np
 import torch
 
 import torchpoly
-from spacetime import CUBIC, derivative, knot_vectors, pcg
+from spacetime import CUBIC, derivative, knot_vectors, pcg, pcg_graph
 
 # Block runs its points in chunks, so it calls the adjoint many times. By
 # default the CUDA adjoint measures the samples' working set on every call to
@@ -349,21 +349,23 @@ class Splines:
         if basis == 'cubic':                    # one set of operators for every field
             self.ops = {o: self.op(o, (3, 3, 3)) for o in 'vxyzt'}
 
-    def op(self, o, deg):
+    def op(self, o, deg, dtype=None):
         """Operator o on fields of spatial degrees deg: 'v' (the value), a
         derivative named by its variables ('x', 't', 'xx', 'xy', ...), or a
-        pair of operators (their product's pieces)."""
-        if (o, deg) not in self._ops:
+        pair of operators (their product's pieces); its bases in dtype
+        (default the splines')."""
+        dtype = dtype or self.dtype
+        if (o, deg, dtype) not in self._ops:
             if isinstance(o, tuple):
-                op = self.op(o[0], deg).times(self.op(o[1], deg))
+                op = self.op(o[0], deg, dtype).times(self.op(o[1], deg, dtype))
             else:
                 pieces = [PIECES[p] for p in deg] + [CUBIC]
                 for d in ('xyzt'.index(v) for v in o if v != 'v'):
                     pieces[d] = derivative(pieces[d], 1, self.h if d < 3 else self.ht)
-                op = Op(pieces, self.knots, self.dev, self.dtype)
+                op = Op(pieces, self.knots, self.dev, dtype)
                 assert tuple(b.extent for b in op.bases) == self.extents
-            self._ops[o, deg] = op
-        return self._ops[o, deg]
+            self._ops[o, deg, dtype] = op
+        return self._ops[o, deg, dtype]
 
     def groups(self, F):
         """The fields 0 .. F - 1 in runs of equal spatial degrees: (slice, deg)."""
@@ -388,7 +390,8 @@ class Splines:
         non-contiguous slice of out, which torchpoly writes through a copy;
         keep out itself contiguous so a whole group is written directly."""
         for f, deg in self.groups(out.shape[-2]):
-            torchpoly.adjoint_(self.op(o, deg).bases, iv, fr, dual[:, f], out[..., f, :])
+            torchpoly.adjoint_(self.op(o, deg, out.dtype).bases, iv, fr, dual[:, f],
+                               out[..., f, :])
 
     def encode(self, x, t):
         """(interval, frac) of points x (m, 3) at times t (m,) in [0, T]; x
@@ -463,15 +466,36 @@ class Block:
         self.chunk = chunk
 
     def chunks(self):
-        """(slice, fn on the slice's aux) per chunk."""
+        """(slice, fn on the slice's aux) per chunk; one chunk is slice None,
+        the whole tensors (see part)."""
         m = self.iv.shape[0]
+        if m <= self.chunk:
+            yield None, lambda F: self.fn(F, self.aux)
+            return
         for s0 in range(0, m, self.chunk):
             s = slice(s0, min(m, s0 + self.chunk))
             aux = {k: v[s] for k, v in self.aux.items()}
             yield s, lambda F, aux=aux: self.fn(F, aux)
 
-    def features(self, c, s=slice(None)):
-        return {o: self.sp.apply(o, self.iv[s], self.fr[s], c) for o in self.ops}
+    def part(self, t, s):
+        """t's chunk s; None: t itself. torchpoly caches the adjoint's launch
+        statistics per sample tensor (its identity, data pointer and version),
+        so a fresh view per call misses, and a miss syncs with the host: fatal
+        during CUDA graph capture. The block's own sample tensors (iv, fr,
+        _fr64) therefore give the same view of a chunk on every call."""
+        if s is None:
+            return t
+        if not any(t is getattr(self, k, None) for k in ('iv', 'fr', '_fr64')):
+            return t[s]
+        views = self.__dict__.setdefault('_views', {})
+        key = (id(t), s.start, s.stop)
+        if key not in views or views[key][0] is not t:
+            views[key] = (t, t[s])          # t kept alive: its id is not reused
+        return views[key][1]
+
+    def features(self, c, s=None):
+        return {o: self.sp.apply(o, self.part(self.iv, s), self.part(self.fr, s), c)
+                for o in self.ops}
 
     def rows(self, c):
         return torch.cat([fn(self.features(c, s)) for s, fn in self.chunks()])
@@ -502,7 +526,7 @@ class Block:
     def vjp_(self, w, out):
         """out += J^T w = sum_o Phi_o^T (fn'(F)^T w)_o, in place."""
         for (s, _), vjp in zip(self.chunks(), self._vjp):
-            self._scatter(s, vjp(w[s])[0], out)
+            self._scatter(s, vjp(self.part(w, s))[0], out)
 
     def normal_(self, v, out):
         """out += J^T J v, chunk by chunk."""
@@ -511,18 +535,25 @@ class Block:
 
     def _scatter(self, s, g, out):
         for o, d in g.items():
-            self.sp.adjoint_(o, self.iv[s], self.fr[s], d, out)
+            self.sp.adjoint_(o, self.part(self.iv, s), self.part(self.fr, s), d, out)
 
     def diag_(self, out):
         """out += diag(J^T J), exact: per point, fn's Jacobian columns k_o for
         each operator on a field give K[a, b] = k_a . k_b, scattered by the
-        adjoint of the product of a's and b's pieces (the field's own)."""
+        adjoint of the product of a's and b's pieces (the field's own). In
+        float64, then added to out: the cross terms (a != b) have either sign
+        and cancel where a coefficient is barely seen, which float32 loses
+        (down to zero or below)."""
         F_, S = out.shape[-2:]
+        f64 = torch.float64
+        acc = torch.zeros(out.shape, dtype=f64, device=out.device)
+        if getattr(self, '_fr64', None) is None:
+            self._fr64 = self.fr.to(f64)        # kept: torchpoly caches per sample tensor
         ops = list(self.ops)
         pairs = [(a, b) for i, a in enumerate(ops) for b in ops[i:]]
         for (s, fn), Fc in zip(self.chunks(), self.F):
-            K = {pq: torch.zeros(s.stop - s.start, F_, S, dtype=out.dtype, device=out.device)
-                 for pq in pairs}
+            m = self.part(self.iv, s).shape[0]
+            K = {pq: torch.zeros(m, F_, S, dtype=f64, device=out.device) for pq in pairs}
             for f in range(F_):
                 cols = {}
                 for o in ops:
@@ -530,11 +561,12 @@ class Block:
                     t[o][:, f] = 1
                     cols[o] = torch.func.jvp(fn, (Fc,), (t,))[1]
                 for a, b in pairs:
-                    k = (cols[a] * cols[b]).sum(1)
+                    k = (cols[a].to(f64) * cols[b].to(f64)).sum(1)
                     K[(a, b)][:, f] = k if a == b else 2 * k
             for pq, k in K.items():
                 if bool(k.any()):
-                    self.sp.adjoint_(pq, self.iv[s], self.fr[s], k, out)
+                    self.sp.adjoint_(pq, self.part(self.iv, s), self.part(self._fr64, s), k, acc)
+        out += acc.to(out.dtype)
 
 
 class Problem:
@@ -576,21 +608,45 @@ class Problem:
             b.diag_(d)
         return d
 
+    def jacobi(self, floor=0.0):
+        """1 / diag, the diagonal floored at floor times its median per field
+        and channel (floor 0: as it is)."""
+        d = self.diag()
+        if floor:
+            d = torch.maximum(d, floor * d.flatten(0, -3).median(0).values)
+        return 1 / d
+
     def gauss_newton(self, c, steps=12, rtol=3e-3, forcing=0.1, cg_tol=1e-4, cg_max=300,
-                     log=None):
+                     log=None, graph=False, precond=None, jacobi_floor=0.0, damping=None):
         """Gauss-Newton: each step by Jacobi-PCG to |g| / |g_0| (clamped to
         [cg_tol, forcing]) or cg_max iterations, then Armijo backtracking per
         scenario. A scenario stops once a step lowers its objective by less
-        than rtol relative, or the line search finds no decrease."""
+        than rtol relative, or the line search finds no decrease. graph: the
+        CG iterations as a CUDA graph (spacetime.pcg_graph). precond: a
+        function (problem, step, the previous CG's iterations) -> the
+        preconditioner (a function r -> M^-1 r); None: Jacobi, its diagonal
+        floored at jacobi_floor times the field's median (per channel): diag()
+        sums products of operators, which cancel in float32 where a
+        coefficient is barely seen, down to zero or below. damping: the first
+        mu of Levenberg-Marquardt steps instead of the line search
+        (levenberg_marquardt; precond then also gets shift=mu)."""
+        if damping:
+            return self.levenberg_marquardt(c, damping, steps, rtol, forcing, cg_tol, cg_max,
+                                            log, graph, precond, jacobi_floor)
         dims = tuple(range(c.dim() - 1))
         active = torch.ones(self.S, dtype=torch.bool, device=c.device)
         obj, g = self.linearize(c)
         g0 = g.square().sum(dims).sqrt()
         history = [dict(objective=obj.tolist())]
+        its_last = 0
         for step in range(steps):
             g = torch.where(active, g, 0.0)
             tol = (g.square().sum(dims).sqrt() / g0).clamp(cg_tol, forcing)
-            d, its = pcg(self.normal, -g, 1 / self.diag(), tol, cg_max)
+            solver = pcg_graph if graph else pcg
+            minv = (self.jacobi(jacobi_floor) if precond is None
+                    else precond(self, step, its_last))
+            d, its = solver(self.normal, -g, minv, tol, cg_max)
+            its_last = its
             slope = (g * d).sum(dims)
             alpha = torch.ones(self.S, dtype=c.dtype, device=c.device)
             done, c_next = ~active, c.clone()
@@ -610,6 +666,69 @@ class Problem:
             history.append(dict(objective=obj.tolist(), cg=its, alpha=alpha.tolist()))
             if log:
                 log(f'    step {step}: {its:3d} CG, objective '
+                    + ' '.join(f'{v:.4g}' for v in obj.tolist()))
+            if not bool(active.any()):
+                break
+        return c, history
+
+    def levenberg_marquardt(self, c, mu0, steps=12, rtol=3e-3, forcing=0.1, cg_tol=1e-4,
+                            cg_max=300, log=None, graph=False, precond=None, jacobi_floor=0.0):
+        """gauss_newton with Levenberg-Marquardt damping instead of the line
+        search: each step solves (J^T J + mu D) d = -g, D = diag(J^T J)
+        (Marquardt's scaling, which damps the poorly determined coefficients
+        most), by PCG as gauss_newton's. rho = the objective's decrease over
+        the Gauss-Newton model's (undamped); the step is taken when the
+        objective falls, and mu adapts per scenario (Nielsen): taken, mu *=
+        max(1/3, 1 - (2 rho - 1)^3) and nu = 2; refused, mu *= nu and nu *= 2.
+        A scenario stops once a taken step lowers its objective by less than
+        rtol relative, or mu passes 1e8. Every solve counts as a step."""
+        dims = tuple(range(c.dim() - 1))
+        S, dev, dt = self.S, c.device, c.dtype
+        active = torch.ones(S, dtype=torch.bool, device=dev)
+        mu = torch.full((S,), float(mu0), dtype=dt, device=dev)
+        nu = torch.full_like(mu, 2.0)
+        obj, g = self.linearize(c)
+        D = self.diag()
+        g0 = g.square().sum(dims).sqrt()
+        history = [dict(objective=obj.tolist())]
+        its_last = 0
+        solver = pcg_graph if graph else pcg
+        for step in range(steps):
+            g = torch.where(active, g, 0.0)
+            tol = (g.square().sum(dims).sqrt() / g0).clamp(cg_tol, forcing)
+            muD = mu * D
+            normal = lambda v: self.normal(v) + muD * v  # noqa: E731
+            if precond is None:
+                Dj = D
+                if jacobi_floor:
+                    Dj = torch.maximum(D, jacobi_floor * D.flatten(0, -3).median(0).values)
+                minv = 1 / (Dj + muD)
+            else:
+                minv = precond(self, step, its_last, shift=float(mu.max()))
+            d, its = solver(normal, -g, minv, tol, cg_max)
+            its_last = its
+            pred = -(g * d).sum(dims) - 0.5 * (d * self.normal(d)).sum(dims)
+            obj_c = self.objective(c + d)
+            rho = (obj - obj_c) / torch.where(pred > 0, pred, 1.0)
+            ok = active & (pred > 0) & (obj_c < obj)
+            c = torch.where(ok, c + d, c)
+            used = mu.clone()
+            mu = torch.where(ok, mu * torch.clamp(1 - (2 * rho - 1) ** 3, min=1 / 3),
+                             torch.where(active, mu * nu, mu))
+            nu = torch.where(ok, torch.full_like(nu, 2.0), torch.where(active, nu * 2, nu))
+            if bool(ok.any()):
+                obj_new, g = self.linearize(c)
+                D = self.diag()
+            else:
+                obj_new = obj
+            active &= ~(ok & ((obj - obj_new) <= rtol * obj)) & (mu < 1e8)
+            obj = obj_new
+            history.append(dict(objective=obj.tolist(), cg=its, mu=used.tolist(),
+                                rho=rho.tolist(), taken=ok.tolist()))
+            if log:
+                log(f'    step {step}: {its:3d} CG, mu ' + ' '.join(f'{v:.2g}' for v in used.tolist())
+                    + ', rho ' + ' '.join(f'{v:.2f}' for v in rho.tolist())
+                    + ('' if bool(ok.all()) else ', refused') + ', objective '
                     + ' '.join(f'{v:.4g}' for v in obj.tolist()))
             if not bool(active.any()):
                 break

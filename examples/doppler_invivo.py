@@ -28,8 +28,19 @@ k % K == J and reports their chi^2 / n (the wrapped misfit) for each lam.
 Units: cm and 10 ms (velocity m/s, pressure rho (1 m/s)^2 = 7.95 mmHg);
 time 0 is the window's first frame.
 
+The recipe (one beat of a 2D apical four-chamber clip, about a minute on one
+GPU): a thick slab (doppler2d.Slab), 6 mm across in 2 cells with open faces
+and the readings on its mid-plane, flow through the plane penalized with
+weight 1e7 (doppler2d.through_rows: larger keeps the flow more in the
+plane). The data can't tell flow through the plane from lateral flow in it;
+the fit prefers the former, and the weight is the prior that decides.
+
     python examples/doppler_invivo.py --h5 REC.echo.h5 --scene REC.echolab \\
-        --device cuda:0 --out invivo
+        --device cuda:0 --beat 0 --h 0.2 --ht 4.29 --ladder 8:4 2:1 \\
+        --multiple 8:4 --lam 1e5 --mu 1e5 --weights background --no-thin \\
+        --steps 100 --rtol 1e-3 --direct-max 6000 --direct-refresh 30 \\
+        --matched-quadrature --slab-thickness 0.6 --slab-cells 2 \\
+        --slab-through-weight 1e7 --out invivo
 """
 
 from __future__ import annotations
@@ -239,15 +250,69 @@ class Contour:
 # Readings.
 # ---------------------------------------------------------------------------
 
+def background(data, gates=4, beams=4, smooth=8):
+    """The colour flow's background (noise and clutter residue) per gate: its
+    power N (gates,) and lag-one correlation c (gates,), complex, and the
+    effective number of independent pairs M of a gates x beams block.
+
+    The clutter filter shapes the noise, so the background is correlated: c is
+    about -0.19 (phase pi, read as +-V) below 4 cm and up to +0.3 (phase 0)
+    near the probe, where clutter residue dominates. Per gate, over all frames
+    and beams: N is the mean power of the samples below 3 N (iterated from the
+    20th percentile; the background's power is its lowest peak), c = sum r1 /
+    sum r0 over the samples below N, both smoothed over +-smooth gates. M:
+    E R0^2 / E |R1 - c N|^2 over the background-dominated blocks (block power
+    R0 below 1.25 N, below 4 cm, where the background is noise), the spread of
+    a block's R1 about its expectation."""
+    r0, r1 = data['r0'], data['r1']
+    G = r0.shape[1]
+    N, c = np.zeros(G), np.zeros(G, complex)
+    for g in range(G):
+        p = r0[:, g].ravel()
+        n = np.percentile(p, 20)
+        for _ in range(20):
+            n_new = p[p < 3 * n].mean()
+            if abs(n_new - n) < 1e-4 * n:
+                break
+            n = n_new
+        N[g] = n
+        low = p < n
+        c[g] = r1[:, g].ravel()[low].sum() / p[low].sum()
+    k = np.ones(2 * smooth + 1) / (2 * smooth + 1)
+    pad = lambda v: np.pad(v, smooth, mode='edge')  # noqa: E731
+    N = np.convolve(pad(N), k, 'valid')
+    c = np.convolve(pad(c.real), k, 'valid') + 1j * np.convolve(pad(c.imag), k, 'valid')
+    R, A = G // gates * gates, r0.shape[2] // beams * beams
+    blk = lambda a: a[:, :R, :A].reshape(-1, R // gates, gates, A // beams, beams).mean((2, 4))  # noqa: E731
+    R0, R1 = blk(r0), blk(r1)
+    Nb, cb = N[:R].reshape(-1, gates).mean(1), c[:R].reshape(-1, gates).mean(1)
+    deep = data['ranges'][:R].reshape(-1, gates).mean(1) > 0.04
+    sel = (R0 < 1.25 * Nb[:, None]) & deep[:, None]
+    M = float((R0[sel] ** 2).mean() / (np.abs(R1 - cb[:, None] * Nb[:, None]) ** 2)[sel].mean())
+    return N, c, M
+
+
 def readings(data, contour, frames, t0, dev, dtype, gates=4, beams=4, rho_min=0.3,
-             sigma_min=0.02, pairs=None, window=None, loss='chord'):
+             sigma_min=0.02, pairs=None, window=None, loss='chord', weights='kasai'):
     """Block-averaged readings inside the contour in the given frames: a
     doppler2d.Readings (one channel, aliased at V) and per reading its frame,
-    coherence and power."""
+    coherence and power.
+
+    weights 'kasai': blocks of coherence rho = |R1| / R0 below rho_min are
+    lost; the reading is V arg(R1) / pi with Kasai's sigma for N pairs.
+    'background': no cut. The background's expected correlation (background())
+    is removed first, R1s = R1 - c N, and the coherence is that of what is left,
+    with the bias of R1's spread removed: rho_s^2 = (|R1s|^2 - R0^2 / M) /
+    R0^2, at least 0. The reading is V arg(R1s) / pi, sigma Kasai's with rho_s
+    (the same scale as 'kasai' where the background is negligible); a block
+    with rho_s = 0 carries no information and is left out."""
     V = data['vnyq']
     N = pairs or data['pairs']
     R, A = data['r0'].shape[1:]
     R, A = R // gates * gates, A // beams * beams
+    if weights == 'background':
+        Ng, cg, M = background(data, gates, beams)
+        Nb, cb = Ng[:R].reshape(-1, gates).mean(1)[:, None], cg[:R].reshape(-1, gates).mean(1)[:, None]
     rr = data['ranges'][:R].reshape(-1, gates).mean(1)
     aa = data['angles'][:A].reshape(-1, beams).mean(1)
     rg, ag = np.meshgrid(rr, aa, indexing='ij')
@@ -261,12 +326,18 @@ def readings(data, contour, frames, t0, dev, dtype, gates=4, beams=4, rho_min=0.
         t = (data['t'][k] - t0) * 100
         r1 = data['r1'][k, :R, :A].reshape(R // gates, gates, A // beams, beams).mean((1, 3))
         r0 = data['r0'][k, :R, :A].reshape(R // gates, gates, A // beams, beams).mean((1, 3))
-        rho = np.abs(r1) / np.maximum(r0, 1e-30)
+        if weights == 'background':
+            r1 = r1 - cb * Nb
+            rho = np.sqrt(np.maximum(np.abs(r1) ** 2 - r0 ** 2 / M, 0.0)) / np.maximum(r0, 1e-30)
+            informative = (rho > 0).reshape(-1)
+        else:
+            rho = np.abs(r1) / np.maximum(r0, 1e-30)
+            informative = (rho >= rho_min).reshape(-1)
         y = V * np.angle(r1) / np.pi
-        sig = V / np.pi * np.sqrt((1 - np.minimum(rho, 0.999) ** 2) / (2 * N * np.maximum(rho, 1e-3) ** 2))
+        sig = V / np.pi * np.sqrt((1 - np.minimum(rho, 0.999) ** 2) / (2 * N * np.maximum(rho, 1e-6) ** 2))
         sig = np.maximum(sig, sigma_min)
         ins = contour.inside(xs, torch.full((xs.shape[0],), t, **f64)).cpu().numpy()
-        keep = ins & (rho.reshape(-1) >= rho_min)
+        keep = ins & informative
         m = int(keep.sum())
         out['x'].append(xs[torch.tensor(keep, device=dev)])
         out['n'].append(nn[torch.tensor(keep, device=dev)])
@@ -308,10 +379,39 @@ def main():
     ap.add_argument('--mu', type=float, nargs='+', default=[1e5])
     ap.add_argument('--wall', choices=('no-penetration', 'no-slip'), default='no-penetration')
     ap.add_argument('--physics-reach', type=float, default=0.0)
+    ap.add_argument('--matched-quadrature', action='store_true',
+                    help='coarser levels: as many physics points per cm and ms as the '
+                    'finest (doppler2d.physics)')
+    ap.add_argument('--slab-thickness', type=float, default=0.0,
+                    help='a thick slice (doppler2d.Slab): this thickness across the plane (cm), '
+                         'open faces, fields u_x, u_y, u_z, p; 0: 2D')
+    ap.add_argument('--slab-cells', type=int, default=2, help="the slab's cells across")
+    ap.add_argument('--lam-mass', type=float, default=None,
+                    help="the mass rows' weight (default: lam, the momentum rows')")
+    ap.add_argument('--slab-through-weight', type=float, default=0.0,
+                    help="a slab's penalty weight on flow through the plane, u_y, on the scale "
+                         "of --lam (doppler2d.through_rows); 0: none, larger: more in-plane")
+    ap.add_argument('--slab-shear', type=float, default=0.0,
+                    help="a slab's penalty on the in-plane velocity's variation across the "
+                         'thickness, as a velocity scale k in m/s (doppler2d.shear_rows); 0: none')
+    ap.add_argument('--source', action='store_true',
+                    help='the source s (below) even at --source-weight 0: only its smoothness '
+                         'penalized')
+    ap.add_argument('--source-weight', type=float, default=0.0,
+                    help='a source s in the mass rows (div u = s, out-of-plane flow), its size '
+                         'penalized at this weight relative to the mass rows (doppler2d.source_rows); '
+                         '0: none, unless --source')
+    ap.add_argument('--source-length', type=float, default=1.0,
+                    help="the source's smoothness length (cm)")
+    ap.add_argument('--source-time', type=float, default=4.29,
+                    help="the source's smoothness time (10 ms)")
     ap.add_argument('--nu', type=float, default=d2.NU_BLOOD, help='cm^2 per 10 ms')
     ap.add_argument('--gates', type=int, default=4, help='gates per block')
     ap.add_argument('--beams', type=int, default=4, help='beams per block')
-    ap.add_argument('--rho-min', type=float, default=0.3)
+    ap.add_argument('--rho-min', type=float, default=0.3, help="--weights kasai's coherence cut")
+    ap.add_argument('--weights', choices=('kasai', 'background'), default='kasai',
+                    help="the readings' weights (readings): kasai, with the coherence cut; "
+                         'background, with the background correlation removed and no cut')
     ap.add_argument('--sigma-min', type=float, default=0.02, help='m/s')
     ap.add_argument('--loss', choices=('chord', 'wrap'), default='chord',
                     help="the readings' rows (doppler2d.doppler_rows)")
@@ -321,11 +421,46 @@ def main():
     ap.add_argument('--forcing', type=float, default=0.1)
     ap.add_argument('--rtol', type=float, default=3e-3)
     ap.add_argument('--steps', type=int, default=12)
+    ap.add_argument('--direct-max', type=int, default=0,
+                    help='levels with at most this many unknowns: the assembled matrix as '
+                         'preconditioner (doppler2d.Direct); 0: none')
+    ap.add_argument('--direct-refresh', type=int, default=5,
+                    help='refactor when the last CG took more than this many iterations')
+    ap.add_argument('--jacobi-floor', type=float, default=0.0,
+                    help="Jacobi's diagonal floored at this times the field's median")
+    ap.add_argument('--graph', action=argparse.BooleanOptionalAction, default=True,
+                    help='CG iterations as CUDA graphs (spacetime.pcg_graph)')
+    ap.add_argument('--schwarz', action=argparse.BooleanOptionalAction, default=False,
+                    help='levels above the coarsest that are not direct: the two-level '
+                         'Schwarz preconditioner (doppler2d.Schwarz) instead of Jacobi')
+    ap.add_argument('--schwarz-patch', type=int, default=4, help='patch size (coefficients)')
+    ap.add_argument('--schwarz-stride', type=int, default=3, help='patch stride (coefficients)')
+    ap.add_argument('--schwarz-refresh', type=int, default=60,
+                    help='rebuild when the last CG took more than this many iterations')
+    ap.add_argument('--damping', type=float, default=0.0,
+                    help='levels not solved directly: Levenberg-Marquardt steps from this mu '
+                         '(relative to diag(J^T J)) instead of the line search; 0: off')
+    ap.add_argument('--split-rho', type=float, default=0.0,
+                    help='the fine level by ADMM on the convection (doppler2d.split_convection) '
+                         'with this rho, relative to lam; 0: off')
+    ap.add_argument('--split-outer', type=int, default=60, help='ADMM iterations at most')
+    ap.add_argument('--split-inner', type=int, default=1,
+                    help='Gauss-Newton steps per ADMM u-step')
+    ap.add_argument('--split-rtol', type=float, default=0.0,
+                    help="stop once an ADMM iteration changes the objective by less than this "
+                         "(relative); 0: run --split-outer")
     args = ap.parse_args()
     dev, dtype = torch.device(args.device), getattr(torch, args.dtype)
     os.makedirs(args.out, exist_ok=True)
     log = lambda m: print(m, flush=True)  # noqa: E731
-    gn = dict(cg_max=args.cg_max, forcing=args.forcing, rtol=args.rtol, steps=args.steps)
+    gn = dict(cg_max=args.cg_max, forcing=args.forcing, rtol=args.rtol, steps=args.steps,
+              graph=args.graph and dev.type == 'cuda', direct_max=args.direct_max,
+              direct_refresh=args.direct_refresh, jacobi_floor=args.jacobi_floor,
+              schwarz=dict(patch=args.schwarz_patch, stride=args.schwarz_stride,
+                           refresh=args.schwarz_refresh) if args.schwarz else None,
+              damping=args.damping or None,
+              split=dict(rho=args.split_rho, outer=args.split_outer, inner=args.split_inner,
+                         rtol=args.split_rtol) if args.split_rho else None)
 
     data = load(args.h5, args.scene)
     peaks = r_peaks(data['ecg_t'], data['ecg'])
@@ -339,7 +474,13 @@ def main():
     T = (ft[frames[-1]] - t0) * 100
     contour = Contour(data['kf_t'], data['kf_nodes'], data['open_segments'], t0, T, dev)
     rd, info = readings(data, contour, frames, t0, dev, dtype, args.gates, args.beams,
-                        args.rho_min, args.sigma_min, loss=args.loss)
+                        args.rho_min, args.sigma_min, loss=args.loss, weights=args.weights)
+    if args.weights == 'background':
+        Ng, cg, M = background(data, args.gates, args.beams)
+        g = np.searchsorted(data['ranges'], [0.01, 0.02, 0.04, 0.06, 0.08])
+        log(f'background (noise and clutter residue): M {M:.1f} independent pairs per block; at '
+            + ', '.join(f'{100 * data["ranges"][i]:.0f} cm power {10 * np.log10(Ng[i]):.1f} dB, '
+                        f'correlation {cg[i].real:+.2f}{cg[i].imag:+.2f}i' for i in g))
     if args.holdout:
         K, J = args.holdout
         rd.held = torch.tensor(np.isin(info['frame'], [f for i, f in enumerate(frames)
@@ -357,7 +498,13 @@ def main():
         f'{min(contour.area(t) for t in np.linspace(0, T, 50)):.1f}..'
         f'{max(contour.area(t) for t in np.linspace(0, T, 50)):.1f} cm^2 (signed)')
 
-    spaces = d2.levels(contour, args.h, args.ht, T, dev, dtype, args.ladder, args.multiple)
+    dom = d2.Slab(contour, args.slab_thickness, args.slab_cells) if args.slab_thickness \
+        else contour
+    args.source = args.source or args.source_weight > 0
+    assert not (args.slab_thickness and args.source), 'a slab or a source, not both'
+    if args.slab_thickness:
+        rd.lift()
+    spaces = d2.levels(dom, args.h, args.ht, T, dev, dtype, args.ladder, args.multiple)
     e_wave = torch.tensor(np.isin(info['frame'], args.e_frames), device=dev)[~rd.held]
 
     def wraps(sp, c):
@@ -377,12 +524,26 @@ def main():
             name = f'lam {lam:g}, mu {mu:g}'
             log(name)
 
+            src = args.source
+            fine = spaces[-1] if args.matched_quadrature else None
+
             def blocks(sp):
-                return [rd.block(sp),
-                        d2.physics(sp, contour, d2.second_order(args.nu, lam), args.physics_reach),
-                        d2.wall(sp, contour, mu, args.wall)]
+                out = [rd.block(sp),
+                       d2.physics(sp, dom, d2.second_order(args.nu, lam, sp.axes, source=src,
+                                                           lam_mass=args.lam_mass),
+                                  args.physics_reach, fine),
+                       d2.wall(sp, dom, mu, args.wall)]
+                if src:
+                    out.append(d2.source(sp, contour, lam, args.source_weight, args.source_length,
+                                         args.source_time, args.physics_reach, fine))
+                if args.slab_thickness and args.slab_shear:
+                    out.append(d2.shear(sp, dom, lam, args.slab_shear, args.physics_reach, fine))
+                if args.slab_thickness and args.slab_through_weight:
+                    out.append(d2.through(sp, dom, args.slab_through_weight, args.physics_reach,
+                                          fine))
+                return out
             tic = time.perf_counter()
-            lv = d2.solve(spaces, blocks, 3, 1, log, **gn)
+            lv = d2.solve(spaces, blocks, spaces[-1].D + 1 + src, 1, log, **gn)
             seconds = time.perf_counter() - tic
             sp, c = lv[-1]['sp'], lv[-1]['c']
             chi2 = rd.chi2(lv[-1]['prob'].blocks[0], c)
@@ -393,19 +554,29 @@ def main():
                     f'{w["all"]["1"]:.2%}')
             parts = [float(0.5 * b.sqnorm(c)[0]) for b in lv[-1]['prob'].blocks]
             objective = float(ns.Problem.objective(lv[-1]['prob'], c)[0])
+            extra = (['source'] if src else []) + (['shear'] if args.slab_thickness and args.slab_shear
+                                                     else []) \
+                + (['through'] if args.slab_thickness and args.slab_through_weight else [])
             log(f'   objective {objective:.1f} = data {parts[0]:.1f} + physics {parts[1]:.1f} + '
-                f'wall {parts[2]:.1f}')
+                f'wall {parts[2]:.1f}' + ''.join(f' + {n} {v:.1f}' for n, v in zip(extra, parts[3:])))
             held = rd.held_chi2(sp, c)
             sizes = [dict(rows=[b.iv.shape[0] for b in L['prob'].blocks]) for L in lv]
             log(f'   chi2/n {chi2[0]:.3f}' + (f', held-out frames {held[0]:.3f}' if held else '')
                 + f'; {seconds:.0f} s; rows per level (data, physics, wall) '
                 + '; '.join(str(s['rows']) for s in sizes))
+            if args.slab_thickness:     # at the readings' points
+                oop = d2.out_of_plane(sp, rd.x[:, [0, 2]], rd.t, c)
+                log('   out of plane at the readings (rms, m/s; gradients per 10 ms): u_y '
+                    f'{oop["uy"][0]:.4f} at the plane, {oop["uy_faces"][0]:.4f} at the faces; '
+                    f'in-plane u {oop["u"][0]:.4f}; -du_y/dy {oop["s"][0]:.4f} against the '
+                    f'in-plane gradient {oop["grad"][0]:.4f}')
             report['runs'][name] = dict(chi2=chi2, held=held, lam=lam, mu=mu, seconds=seconds,
                                         objective=objective, parts=parts, wraps=per_level,
                                         levels=sizes,
+                                        out_of_plane=oop if args.slab_thickness else None,
                                         cg=[sum(h['cg'] for h in L['history'][1:]) for L in lv])
-            torch.save(dict(c=c.cpu(), lo=[float(v) for v in sp.lo], cells=list(sp.shape[:2]),
-                            h=float(sp.h), nt=int(sp.nt), T=float(sp.T)),
+            torch.save(dict(c=c.cpu(), lo=[float(v) for v in sp.lo], cells=list(sp.shape[:-1]),
+                            h=list(sp.hs), nt=int(sp.nt), T=float(sp.T), axes=sp.axes),
                        os.path.join(args.out, name.replace(', ', '_').replace(' ', '-') + '.pt'))
             with open(os.path.join(args.out, 'report.json'), 'w') as fh:
                 json.dump(report, fh, indent=1)

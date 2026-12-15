@@ -127,15 +127,16 @@ def gauss_points(nx, nt, hx, ht, dev, dtype):
 
 
 def pcg(normal, b, minv, tol, maxit):
-    """Jacobi-preconditioned CG, one independent solve per channel; stops
-    when every channel's residual is below tol * |b|. A channel with b = 0
-    gets x = 0."""
+    """Preconditioned CG, one independent solve per channel; stops when every
+    channel's residual is below tol * |b|. A channel with b = 0 gets x = 0.
+    minv: the Jacobi preconditioner's inverse diagonal, or a function r -> M^-1 r."""
+    precond = minv if callable(minv) else (lambda r: minv * r)
     dims = tuple(range(b.dim() - 1))
     dot = lambda u, v: (u * v).sum(dims)  # noqa: E731
     ratio = lambda a, b: torch.where(b != 0, a / torch.where(b != 0, b, 1), 0)  # noqa: E731
     x = torch.zeros_like(b)
     r = b.clone()
-    z = minv * r
+    z = precond(r)
     p = z.clone()
     rz = dot(r, z)
     bnorm = dot(b, b).sqrt()
@@ -146,11 +147,79 @@ def pcg(normal, b, minv, tol, maxit):
         r -= alpha * ap
         if bool((dot(r, r).sqrt() <= tol * bnorm).all()):
             return x, it
-        z = minv * r
+        z = precond(r)
         rz_new = dot(r, z)
         p = z + ratio(rz_new, rz) * p
         rz = rz_new
     return x, maxit
+
+
+def pcg_graph(normal, b, minv, tol, maxit, every=10):
+    """pcg with its iteration captured once as a CUDA graph and replayed, so
+    an iteration makes one launch and no host sync. The stopping test runs on
+    the host every `every` iterations; in between, a channel whose residual is
+    below tol * |b| stops changing (inside the graph), so x is pcg's for one
+    channel, and for several each channel stops at its own convergence (pcg
+    runs all until the last). The iteration count is the largest channel's.
+    normal must not sync with the host, and must read only tensors that stay
+    put while the graph is replayed (a linearization's); so must a callable minv."""
+    precond = minv if callable(minv) else (lambda r: minv * r)
+    dims = tuple(range(b.dim() - 1))
+    dot = lambda u, v: (u * v).sum(dims)  # noqa: E731
+    ratio = lambda a, b: torch.where(b != 0, a / torch.where(b != 0, b, 1), 0)  # noqa: E731
+    x = torch.zeros_like(b)
+    r = b.clone()
+    z = precond(r)
+    p = z.clone()
+    rz = dot(r, z)
+    thresh = tol * dot(b, b).sqrt()
+    active = dot(r, r).sqrt() > thresh
+    its = torch.zeros_like(rz, dtype=torch.int32)
+
+    def step():
+        ap = normal(p)
+        alpha = torch.where(active, ratio(rz, dot(p, ap)), 0)
+        x.add_(alpha * p)
+        r.sub_(alpha * ap)
+        its.add_(active.to(torch.int32))
+        z.copy_(precond(r))
+        rz_new = dot(r, z)
+        p.copy_(torch.where(active, z + ratio(rz_new, rz) * p, p))
+        rz.copy_(torch.where(active, rz_new, rz))
+        active.logical_and_(dot(r, r).sqrt() > thresh)
+
+    # Warm up on a side stream (real iterations), then capture one; all on
+    # b's device as the current one (capture and launches follow it).
+    with torch.cuda.device(b.device):
+        return _replay(step, active, its, x, b, maxit, every)
+
+
+def _replay(step, active, its, x, b, maxit, every):
+    side = torch.cuda.Stream(b.device)
+    side.wait_stream(torch.cuda.current_stream(b.device))
+    done = 0
+    with torch.cuda.stream(side):
+        for _ in range(min(2, maxit)):
+            step()
+            done += 1
+    torch.cuda.current_stream(b.device).wait_stream(side)
+    if done < maxit:
+        graph = torch.cuda.CUDAGraph()
+        # normal may run autograd graphs built on another stream (torch.func.vjp
+        # at the linearization): let their nodes run on the capturing stream.
+        torch.autograd.graph.set_override_stale_capture_stream(True)
+        try:
+            with torch.cuda.graph(graph):
+                step()
+        finally:
+            torch.autograd.graph.set_override_stale_capture_stream(False)
+        while done < maxit:
+            if done % every == 0 and not bool(active.any()):
+                break
+            graph.replay()
+            done += 1
+        del graph
+    return x, int(its.max())
 
 
 def normal_operator(rows, eps):
