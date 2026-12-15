@@ -713,6 +713,75 @@ class Autograd(unittest.TestCase):
                 with self.assertRaises(RuntimeError, msg=name):
                     call(with_coefficients(fwAD.make_dual(c, torch.ones_like(c))), fr, x)
 
+    def test_saved_tensors(self):
+        """On both operators the backward keeps the tensors it reads as a
+        built-in's does: writing frac, interval, a coefficient or a table in
+        place before a backward (first order, or the backward of a backward)
+        raises instead of differentiating with the new values; saved-tensor
+        hooks apply; and a second backward through a graph that was not
+        retained raises. (Under torch.func.vjp a captured tensor is saved as
+        a fresh wrapper with its own version counter, so there, as for a
+        built-in, a write to it is not seen.)"""
+        writes = {'frac': lambda b, i, f: f.mul_(0.5),
+                  'interval': lambda b, i, f: i.add_(1),
+                  'coefficients': lambda b, i, f: b[1].coefficients.mul_(2),
+                  'table': lambda b, i, f: b[0].table.add_(1)}
+        calls = {'forward': (torchpoly.forward, torchpoly.adjoint),
+                 'adjoint': (torchpoly.adjoint, torchpoly.forward)}
+        stale = 'modified by an inplace operation'
+        for dev in devices():
+            bases, iv, fr, p, d, ext = random_problem(self.rng, 2, 30, 2, dtype=torch.float64,
+                                                      device=dev)
+            table = torch.arange(bases[0].order, dtype=torch.int32, device=dev)[None]
+            bases = [dataclasses.replace(bases[0], table=table), bases[1]]
+
+            def fresh():
+                return ([dataclasses.replace(
+                    b, coefficients=b.coefficients.clone(),
+                    table=None if b.table is None else b.table.clone()) for b in bases],
+                    iv.clone(), fr.clone())
+
+            for name, x, y in (('forward', p, d), ('adjoint', d, p)):
+                op, transpose = calls[name]
+                w = torch.randn_like(y)
+                for what, write in writes.items():
+                    msg = f'{name}, {what} on {dev}'
+                    b, i, f = fresh()
+                    q = x.clone().requires_grad_()
+                    out = op(b, i, f, q)
+                    write(b, i, f)
+                    with self.assertRaisesRegex(RuntimeError, stale, msg=msg):
+                        torch.autograd.grad(out, q, w)
+
+                    b, i, f = fresh()
+                    q, v = x.clone().requires_grad_(), w.clone().requires_grad_()
+                    g, = torch.autograd.grad(op(b, i, f, q), q, v, create_graph=True)
+                    write(b, i, f)
+                    with self.assertRaisesRegex(RuntimeError, stale, msg=msg):
+                        torch.autograd.grad(g, v, torch.randn_like(g))
+
+                want = transpose(bases, iv, fr, w).double().cpu().numpy()
+                packed = []
+
+                def pack(t):
+                    packed.append(t)
+                    return t.clone()
+
+                q = x.clone().requires_grad_()
+                with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+                    out = op(bases, iv, fr, q)
+                self.assertEqual(len(packed), 2 + len(bases) + 1 + (bases[1].table is not None),
+                                 name)
+                self.assertLess(rel_err(torch.autograd.grad(out, q, w)[0], want), 1e-12, name)
+
+                q = x.clone().requires_grad_()
+                out = op(bases, iv, fr, q)
+                out.backward(w, retain_graph=True)
+                out.backward(w)
+                self.assertLess(rel_err(q.grad, 2 * want), 1e-12, name)
+                with self.assertRaisesRegex(RuntimeError, 'second time', msg=name):
+                    out.backward(w)
+
     def test_inplace_not_differentiable(self):
         """On both in-place operators: an input or the written tensor that
         requires grad (under grad mode) or carries a tangent raises; under
