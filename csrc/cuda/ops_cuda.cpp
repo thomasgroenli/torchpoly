@@ -32,9 +32,12 @@
 //                       taking chunks from a queue (option residency forces a
 //                       number of blocks per SM in either direction)
 
-#include <ATen/cuda/CUDAContext.h>
+// The c10 headers, not ATen/cuda/CUDAContext.h, which includes the cuBLAS,
+// cuSPARSE and cuSOLVER headers (torch's Windows wheels ship none).
 #include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAFunctions.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAStream.h>
 #include <torch/library.h>
 
 #include <algorithm>
@@ -298,11 +301,13 @@ void launch(const Problem<T>& in, bool adjoint, const Prepared* prep) {
   Config c = configure(P, adjoint, prep);
   const int device = c10::cuda::current_device();
   const int64_t forced = options().residency.load();
-  const cudaDeviceProp* prop = at::cuda::getDeviceProperties(device);
-  const int64_t sms = prop->multiProcessorCount;
+  int sm_count = 0, l2_bytes = 0;
+  C10_CUDA_CHECK(cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device));
+  C10_CUDA_CHECK(cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, device));
+  const int64_t sms = sm_count;
   const int64_t per_sm =
       forced >= 0 ? forced
-                  : (adjoint ? adjoint_residency(P, *prep, c, device, sms, prop->l2CacheSize) : 0);
+                  : (adjoint ? adjoint_residency(P, *prep, c, device, sms, l2_bytes) : 0);
   if (per_sm > 0) cap_grid(P, c, per_sm, sms);
   const void* fn = compiled(P, c, adjoint, device);
   at::Tensor queue;
@@ -313,7 +318,7 @@ void launch(const Problem<T>& in, bool adjoint, const Prepared* prep) {
   }
   void* args[] = {&P};
   C10_CUDA_CHECK(cudaLaunchKernel(fn, c.grid, dim3(c.block), args, c.smem,
-                                  at::cuda::getCurrentCUDAStream()));
+                                  c10::cuda::getCurrentCUDAStream()));
 }
 
 struct CudaBackend {

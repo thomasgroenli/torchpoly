@@ -46,6 +46,11 @@ std::filesystem::path cache_dir() {
   const char* home = std::getenv("HOME");
   if (xdg && *xdg) return std::filesystem::path(xdg) / "torchpoly";
   if (home && *home) return std::filesystem::path(home) / ".cache" / "torchpoly";
+#ifdef _WIN32
+  // A native Windows process usually has no HOME.
+  const char* local = std::getenv("LOCALAPPDATA");
+  if (local && *local) return std::filesystem::path(local) / "torchpoly" / "cache";
+#endif
   return {};
 }
 

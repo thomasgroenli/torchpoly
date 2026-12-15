@@ -103,7 +103,8 @@ TORCH_LIBRARY_IMPL(torchpoly, CPU, m) {
 }  // namespace torchpoly
 
 // An importable module (torchpoly._C); the operators register on load.
-extern "C" PyObject* PyInit__C(void) {
+// PyMODINIT_FUNC exports the function from a Windows DLL.
+PyMODINIT_FUNC PyInit__C(void) {
   static struct PyModuleDef module = {PyModuleDef_HEAD_INIT, "_C", nullptr, -1, nullptr};
   return PyModule_Create(&module);
 }

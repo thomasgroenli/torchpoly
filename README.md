@@ -13,9 +13,21 @@ pip install --no-build-isolation -e .     # needs torch >= 2.13 and a C++20 comp
 
 The CUDA kernels are compiled at run time with NVRTC, which ships with
 torch's CUDA wheels; the build needs no CUDA compiler, only the CUDA
-runtime and NVRTC headers: a CUDA toolkit (`$CUDA_HOME`), or torch's NVIDIA
-pip wheels plus `nvidia-cuda-crt` (the runtime headers' `crt/` part), e.g.
-`pip install "nvidia-cuda-crt==13.2.*"` for torch built with CUDA 13.2.
+runtime and NVRTC headers of torch's CUDA major version: a CUDA toolkit
+(`$CUDA_HOME`), or torch's NVIDIA pip wheels plus `nvidia-cuda-crt` (the
+runtime headers' `crt/` part), e.g. `pip install "nvidia-cuda-crt==13.2.*"`
+for torch built with CUDA 13.2. A toolkit of another major version is
+skipped.
+
+**Windows.** The build uses MSVC (Visual Studio 2022 Build Tools). torch's
+Windows wheels carry the CUDA runtime and NVRTC DLLs but not their headers
+or import libraries: take them from a matching CUDA toolkit
+(`$CUDA_HOME` or `$CUDA_PATH`), or in a conda environment from
+conda-forge, which the build finds in the environment's `Library/`:
+
+```sh
+micromamba install -c conda-forge cuda-cudart-dev=13.2 cuda-nvrtc-dev=13.2 cuda-crt-dev_win-64=13.2
+```
 
 ## Usage
 
@@ -180,7 +192,8 @@ channels per pass and the launch configuration are compile-time constants,
 so the loops over dimensions, slots and channels unroll and the addressing
 folds. A specialization compiles once (about 0.3 to 1 s) and is kept in
 memory and on disk (`$XDG_CACHE_HOME/torchpoly`, default
-`~/.cache/torchpoly`; safe to delete).
+`~/.cache/torchpoly`, on Windows without `HOME`
+`%LOCALAPPDATA%\torchpoly\cache`; safe to delete).
 
 Per sample, the active dimensions' addressing is computed once; dimensions
 of order 1 fold into one factor; the combinations are an odometer whose outer
@@ -325,7 +338,9 @@ python bench/bench.py --device cuda:0 --spc 1 16 --samples random
 ```
 
 The first test run compiles a few hundred kernel specializations (a few
-minutes); later runs take seconds.
+minutes); later runs take seconds. `CUDA_VISIBLE_DEVICES=-1` runs the CPU
+alone. On Windows, the `torch.compile` tests need `cl` on `PATH` (a shell
+set up by `vcvars64.bat`) and, on CUDA, Triton (`triton-windows`).
 
 ```
 csrc/torchpoly.h       the problem record and per-dimension math (CPU and CUDA)
