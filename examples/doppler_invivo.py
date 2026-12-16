@@ -59,11 +59,14 @@ import doppler2d as d2
 import navier_stokes as ns
 
 
-def load(h5_path, scene_path, domain='LV cavity'):
+def load(h5_path, scene_path, domain=None):
     """The colour flow (r0, r1 (frames, gates, beams), times (s), ranges and
     angles, apex (x, z), all in metres and seconds), the ECG and the contour
     (keyframe times, nodes (keyframes, nodes, 2) in probe x-z metres, open
-    segments, apex node)."""
+    segments, apex node or None, valves). The contour is the domain named
+    domain; None: 'LV cavity', or the scene's only domain. Valves: the
+    domain's sections, each a dict of name, segments and schedule, a list of
+    (time (s), open) from which the state holds (the first state before)."""
     out = {}
     with h5py.File(h5_path, 'r') as S:
         g = S['sources/cfi']
@@ -81,12 +84,21 @@ def load(h5_path, scene_path, domain='LV cavity'):
         scene = json.load(fh)
     ann = scene['datasets'][0]['domains']['annotations']
     assert ann['coordinates'] == 'probe-xz-m' and ann['timeUnit'] == 's'
-    dom = next(d for d in ann['domains'] if d['name'] == domain)
+    doms = ann['domains']
+    dom = next((d for d in doms if d['name'] == (domain or 'LV cavity')), None)
+    if dom is None:
+        assert domain is None and len(doms) == 1, \
+            f"no domain {domain or 'LV cavity'!r} among {[d['name'] for d in doms]}"
+        dom = doms[0]
     kf = sorted(dom['keyframes'], key=lambda k: k['time'])
     opens = {tuple(k.get('openSegments', [])) for k in kf}
     assert len(opens) == 1, 'open segments that change between keyframes'
     out.update(kf_t=np.array([k['time'] for k in kf]), kf_nodes=np.array([k['nodes'] for k in kf]),
-               open_segments=list(opens.pop()), apex_node=dom.get('cardiac', {}).get('apex'))
+               open_segments=list(opens.pop()), apex_node=dom.get('cardiac', {}).get('apex'),
+               valves=[dict(name=v['name'], segments=[int(i) for i in v['segments']],
+                            schedule=[(float(e['time']), bool(e['open']))
+                                      for e in sorted(v['schedule'], key=lambda e: e['time'])])
+                       for v in dom.get('sections', [])])
     return out
 
 
@@ -102,6 +114,96 @@ def r_peaks(t, ecg, gap=0.3):
         else:
             out.append(i)
     return t[out]
+
+
+# ---------------------------------------------------------------------------
+# The supercycle: every beat folded into one periodic cycle.
+# ---------------------------------------------------------------------------
+
+EVENTS = ('MV closes', 'AV opens', 'AV closes', 'MV opens')
+
+
+def phase_anchors(data, peaks):
+    """The recording's time -> one reference cycle's: anchors (times (s),
+    unwrapped phases (s)), the period Tc (s) and the events' phases in the
+    cycle (s, from the mitral closure; None without valves).
+
+    With the valves' schedules (load's 'MV' and 'AV'), the anchors are their
+    events (mitral closure, aortic opening, aortic closure, mitral opening),
+    each segment between two events stretched to the reference's: the mean
+    of the recording's complete segments. A mitral closure after the last
+    mitral opening is estimated from the next R peak, by the mean delay from
+    an R peak to the mitral closure after it. Without them, the anchors are
+    the R peaks, Tc the mean R-R. Outside the anchors the phase runs at the
+    recording's pace."""
+    ev = []
+    for v in data.get('valves', []):
+        sched = v['schedule']
+        for (t, o), (_, o_prev) in zip(sched[1:], sched[:-1]):
+            if o != o_prev and v['name'] in ('MV', 'AV'):
+                ev.append((t, EVENTS.index(f"{v['name']} {'opens' if o else 'closes'}")))
+    ev.sort()
+    if len(ev) >= 4 and all((b[1] - a[1]) % 4 == 1 for a, b in zip(ev, ev[1:])):
+        mvc = [t for t, k in ev if k == 0]
+        delays = [t - peaks[peaks <= t].max() for t in mvc
+                  if (peaks <= t).any() and t - peaks[peaks <= t].max() < 0.15]
+        if ev[-1][1] == 3 and delays and (peaks > ev[-1][0]).any():
+            ev.append((float(peaks[peaks > ev[-1][0]][0] + np.mean(delays)), 0))
+        times = np.array([t for t, _ in ev])
+        kinds = np.array([k for _, k in ev])
+        dur = np.diff(times)
+        d = np.array([dur[kinds[:-1] == k].mean() for k in range(4)])
+        assert np.isfinite(d).all(), 'a segment of the cycle never completes'
+        start = np.r_[0, np.cumsum(d)[:-1]]
+        Tc = float(d.sum())
+        cyc = np.cumsum(kinds == 0) - 1
+        return (times, cyc * Tc + start[kinds]), Tc, dict(zip(EVENTS, start.tolist()))
+    assert len(peaks) >= 2, 'no valve events and fewer than two R peaks'
+    Tc = float(np.diff(peaks).mean())
+    return (np.asarray(peaks, dtype=float), Tc * np.arange(len(peaks))), Tc, None
+
+
+def unwrapped_phase(anchors, t):
+    """The unwrapped phase (s) at times t (s): linear between the anchors,
+    the recording's pace outside."""
+    at, ap = anchors
+    t = np.asarray(t, dtype=float)
+    return np.where(t < at[0], ap[0] - (at[0] - t),
+                    np.where(t > at[-1], ap[-1] + (t - at[-1]), np.interp(t, at, ap)))
+
+
+def supercycle(data, peaks, step=0.015):
+    """The recording folded into one cycle (phase_anchors): anchors, Tc (s),
+    the events' phases, and the cycle's contour, periodic: keyframes about
+    step s apart, each the mean of the beats' contours at that phase (the
+    annotated keyframes interpolated linearly in time), with the beats that
+    cover it counted; the valves open and close at the reference events."""
+    anchors, Tc, events = phase_anchors(data, peaks)
+    kt, P = data['kf_t'], np.asarray(data['kf_nodes'])
+    tg = np.linspace(kt[0], kt[-1], 20001)
+    pg = unwrapped_phase(anchors, tg)
+    M = max(8, round(Tc / step))
+    ph = np.arange(M) * Tc / M
+    flat = P.reshape(len(kt), -1)
+    nodes, cover = [], []
+    for f in ph:
+        ts = [np.interp(f + j * Tc, pg, tg)
+              for j in range(math.floor((pg[0] - f) / Tc), math.ceil((pg[-1] - f) / Tc) + 1)
+              if pg[0] <= f + j * Tc <= pg[-1]]
+        nodes.append(np.mean([[np.interp(t, kt, col) for col in flat.T] for t in ts], 0))
+        cover.append(len(ts))
+    valves = []
+    if events is not None:
+        valves = [dict(name='MV', segments=next(v['segments'] for v in data['valves']
+                                                 if v['name'] == 'MV'),
+                       schedule=[(0.0, False), (events['MV opens'], True)]),
+                  dict(name='AV', segments=next(v['segments'] for v in data['valves']
+                                                 if v['name'] == 'AV'),
+                       schedule=[(0.0, False), (events['AV opens'], True),
+                                 (events['AV closes'], False)])]
+    return dict(anchors=anchors, Tc=Tc, events=events, kf_t=ph,
+                kf_nodes=np.array(nodes).reshape(M, *P.shape[1:]), cover=np.array(cover),
+                valves=valves)
 
 
 # ---------------------------------------------------------------------------
@@ -126,17 +228,29 @@ class Contour:
     """A moving cavity: nodes (keyframes, n, 2) at keyframe times, linear in time
     between them (held outside), joined by a closed uniform Catmull-Rom curve,
     segment i from node i to node i + 1; the open segments are straight chords
-    and carry no wall. Lengths in cm, times in 10 ms from t0 (both given in
-    metres and seconds)."""
+    and carry no wall. Valves (load's) are straight chords too, and carry a wall
+    only while their schedule has them closed. Lengths in cm, times in 10 ms
+    from t0 (both given in metres and seconds). period (10 ms): the contour and
+    the valves repeat with it (a supercycle's); the keyframes then lie in one
+    period from t0, and the last joins the first."""
 
     static = False
 
-    def __init__(self, kf_t, kf_nodes, open_segments, t0, window, dev, per_segment=16):
+    def __init__(self, kf_t, kf_nodes, open_segments, t0, window, dev, per_segment=16,
+                 valves=(), period=None):
         f64 = dict(dtype=torch.float64, device=dev)
         self.kt_np = (np.asarray(kf_t, dtype=np.float64) - t0) * 100
         self.P = torch.tensor(np.asarray(kf_nodes) * 100, **f64)
+        self.period = period
+        if period:
+            self.kt_np = np.r_[self.kt_np, self.kt_np[0] + period]
+            self.P = torch.cat([self.P, self.P[:1]])
         self.n = self.P.shape[1]
         self.open = set(int(s) for s in open_segments)
+        self.valves = [(set(v['segments']), (np.array([e[0] for e in v['schedule']]) - t0) * 100,
+                        np.array([e[1] for e in v['schedule']])) for v in valves]
+        self.chords = self.open.union(*(segs for segs, _, _ in self.valves))
+        self._chord = torch.tensor([i in self.chords for i in range(self.n)], device=dev)
         self.window, self.dev, self.per = window, dev, per_segment
         u = torch.arange(per_segment, **f64) / per_segment
         self.Wp, self.Wd = catmull_rom(u), catmull_rom_d(u)
@@ -147,6 +261,8 @@ class Contour:
     def nodes(self, t):
         """Node positions and velocities (n, 2) at time t (a number)."""
         kt = self.kt_np
+        if self.period:
+            t = kt[0] + (t - kt[0]) % self.period
         j = int(np.clip(np.searchsorted(kt, t) - 1, 0, len(kt) - 2))
         a = (t - kt[j]) / (kt[j + 1] - kt[j])
         v = (self.P[j + 1] - self.P[j]) / (kt[j + 1] - kt[j])
@@ -154,13 +270,30 @@ class Contour:
             return self.P[0 if a < 0 else -1], torch.zeros_like(v)
         return self.P[j] + (t - kt[j]) * v, v
 
+    def open_at(self, t):
+        """The segments open at time t: the open segments and the valves open then."""
+        out = set(self.open)
+        if self.period:
+            t = t % self.period
+        for segs, times, state in self.valves:
+            if state[max(0, int(np.searchsorted(times, t, side='right')) - 1)]:
+                out |= segs
+        return out
+
     def _points(self, P, u_w, u_l):
         """Points per segment (n, k, 2) from nodes P with weights u_w (curve) and u_l
-        (chord), the open segments straight."""
+        (chord), the chords (open segments and valves) straight."""
         curve = torch.einsum('kc,ncd->nkd', u_w, P[self.ctrl])
         chord = torch.einsum('kc,ncd->nkd', u_l, P[self.ctrl[:, 1:3]])
-        is_open = torch.tensor([i in self.open for i in range(self.n)], device=self.dev)
-        return torch.where(is_open[:, None, None], chord, curve)
+        return torch.where(self._chord[:, None, None], chord, curve)
+
+    def _weights(self, u, seg):
+        """Each point's weights on its segment's four control points and their
+        u-derivatives, (m, 4) each: Catmull-Rom, or linear on a chord."""
+        z, o = torch.zeros_like(u), torch.ones_like(u)
+        c = self._chord[seg][:, None]
+        return (torch.where(c, torch.stack([z, 1 - u, u, z], -1), catmull_rom(u)),
+                torch.where(c, torch.stack([z, -o, o, z], -1), catmull_rom_d(u)))
 
     def polygon(self, t):
         """The closed curve at time t, as a polygon (n * per_segment, 2)."""
@@ -214,18 +347,21 @@ class Contour:
 
     def wall(self, spacing, t):
         """Points about `spacing` apart, equal in arc length along the wall (the
-        segments not open), at time t: x (m, 2), outward normals, lengths dl
-        (m,), the wall's velocity (m, 2)."""
+        segments not open at t), at time t: x (m, 2), outward normals, lengths
+        dl (m,), the wall's velocity (m, 2)."""
         P, V = self.nodes(t)
         k = 64
         u = torch.arange(k + 1, dtype=torch.float64, device=self.dev) / k
-        segs = [i for i in range(self.n) if i not in self.open]
+        is_open = self.open_at(t)
+        segs = [i for i in range(self.n) if i not in is_open]
         # Walk the wall from the segment after an open one (one wall run when one
         # segment is open).
-        start = (max(self.open) + 1) % self.n if self.open else 0
+        start = (max(is_open) + 1) % self.n if is_open else 0
         segs = sorted(segs, key=lambda i: (i - start) % self.n)
-        W = catmull_rom(u)
-        pts = torch.einsum('kc,ncd->nkd', W, P[self.ctrl[segs]])              # (s, k + 1, 2)
+        st = torch.tensor(segs, device=self.dev)
+        W = self._weights(u.repeat(len(segs)), st.repeat_interleave(k + 1))[0]
+        pts = torch.einsum('skc,scd->skd', W.reshape(len(segs), k + 1, 4),
+                           P[self.ctrl[st]])                                    # (s, k + 1, 2)
         seg_len = (pts[:, 1:] - pts[:, :-1]).norm(dim=-1)                    # (s, k)
         cum = torch.cat([torch.zeros(1, dtype=torch.float64, device=self.dev),
                          seg_len.reshape(-1).cumsum(0)])
@@ -235,8 +371,8 @@ class Contour:
         j = torch.clamp(torch.searchsorted(cum, s) - 1, 0, seg_len.numel() - 1)
         frac = (s - cum[j]) / seg_len.reshape(-1)[j]
         si, ui = j // k, (j % k + frac) / k
-        ctrl = self.ctrl[torch.tensor(segs, device=self.dev)[si]]          # (m, 4)
-        w, wd = catmull_rom(ui), catmull_rom_d(ui)
+        ctrl = self.ctrl[st[si]]                                            # (m, 4)
+        w, wd = self._weights(ui, st[si])
         x = (w[..., None] * P[ctrl]).sum(1)
         tan = (wd[..., None] * P[ctrl]).sum(1)
         vel = (w[..., None] * V[ctrl]).sum(1)
@@ -293,10 +429,11 @@ def background(data, gates=4, beams=4, smooth=8):
 
 
 def readings(data, contour, frames, t0, dev, dtype, gates=4, beams=4, rho_min=0.3,
-             sigma_min=0.02, pairs=None, window=None, loss='chord', weights='kasai'):
+             sigma_min=0.02, pairs=None, window=None, loss='chord', weights='kasai', times=None):
     """Block-averaged readings inside the contour in the given frames: a
     doppler2d.Readings (one channel, aliased at V) and per reading its frame,
-    coherence and power.
+    coherence and power. A frame's time (10 ms) is (its time - t0) * 100, or
+    times[frame] (a supercycle's phases).
 
     weights 'kasai': blocks of coherence rho = |R1| / R0 below rho_min are
     lost; the reading is V arg(R1) / pi with Kasai's sigma for N pairs.
@@ -323,7 +460,7 @@ def readings(data, contour, frames, t0, dev, dtype, gates=4, beams=4, rho_min=0.
     nn = torch.tensor(n.reshape(-1, 2), **f64)
     out = dict(x=[], t=[], n=[], y=[], w=[], frame=[], rho=[], power=[])
     for k in frames:
-        t = (data['t'][k] - t0) * 100
+        t = (data['t'][k] - t0) * 100 if times is None else times[k]
         r1 = data['r1'][k, :R, :A].reshape(R // gates, gates, A // beams, beams).mean((1, 3))
         r0 = data['r0'][k, :R, :A].reshape(R // gates, gates, A // beams, beams).mean((1, 3))
         if weights == 'background':
@@ -366,6 +503,9 @@ def main():
     ap.add_argument('--out', default='invivo')
     ap.add_argument('--beat', type=int, default=0,
                     help='fit the frames between R peaks beat and beat + 1 (-1: all frames)')
+    ap.add_argument('--supercycle', action='store_true',
+                    help='fold every frame into one periodic cycle (phase_anchors, supercycle): '
+                         'periodic time, the beats\' contours averaged; --beat is ignored')
     ap.add_argument('--h', type=float, default=0.2, help='cell size (cm), the fine level')
     ap.add_argument('--ht', type=float, default=0.6, help='time cell (10 ms), the fine level')
     ap.add_argument('--ladder', type=d2.ladder_arg, nargs='+', default=[(2, 2)], metavar='S:T',
@@ -465,19 +605,39 @@ def main():
     data = load(args.h5, args.scene)
     peaks = r_peaks(data['ecg_t'], data['ecg'])
     ft = data['t']
-    if args.beat < 0:
-        frames = list(range(len(ft)))
+    times, sc = None, None
+    if args.supercycle:
+        sc = supercycle(data, peaks)
+        frames, t0, T = list(range(len(ft))), 0.0, sc['Tc'] * 100
+        times = {k: float(unwrapped_phase(sc['anchors'], ft[k]) % sc['Tc']) * 100 for k in frames}
+        contour = Contour(sc['kf_t'], sc['kf_nodes'], data['open_segments'], 0.0, T, dev,
+                          valves=sc['valves'], period=T)
+        ev = sc['events'] or {}
+        log(f'supercycle: Tc {1000 * sc["Tc"]:.0f} ms, anchored at '
+            + ('the valve events, in the cycle ' + ', '.join(f'{k} {1000 * v:.0f} ms'
+                                                             for k, v in ev.items())
+               if ev else 'the R peaks')
+            + f'; anchors {np.round(sc["anchors"][0], 3).tolist()} s; contour from '
+            f'{len(sc["kf_t"])} keyframes, beats per keyframe {sc["cover"].min()}..'
+            f'{sc["cover"].max()}; frame phases (ms) '
+            + ' '.join(f'{10 * times[k]:.0f}' for k in frames))
     else:
-        a, b = peaks[args.beat], peaks[args.beat + 1]
-        frames = [k for k in range(len(ft)) if a <= ft[k] <= b]
-    t0 = ft[frames[0]]
-    T = (ft[frames[-1]] - t0) * 100
-    contour = Contour(data['kf_t'], data['kf_nodes'], data['open_segments'], t0, T, dev)
+        if args.beat < 0:
+            frames = list(range(len(ft)))
+        else:
+            a, b = peaks[args.beat], peaks[args.beat + 1]
+            frames = [k for k in range(len(ft)) if a <= ft[k] <= b]
+        t0 = ft[frames[0]]
+        T = (ft[frames[-1]] - t0) * 100
+        contour = Contour(data['kf_t'], data['kf_nodes'], data['open_segments'], t0, T, dev,
+                          valves=data['valves'])
     rd, info = readings(data, contour, frames, t0, dev, dtype, args.gates, args.beams,
-                        args.rho_min, args.sigma_min, loss=args.loss, weights=args.weights)
+                        args.rho_min, args.sigma_min, loss=args.loss, weights=args.weights,
+                        times=times)
     if args.weights == 'background':
         Ng, cg, M = background(data, args.gates, args.beams)
-        g = np.searchsorted(data['ranges'], [0.01, 0.02, 0.04, 0.06, 0.08])
+        g = np.searchsorted(data['ranges'], [d for d in (0.01, 0.02, 0.04, 0.06, 0.08)
+                                             if d <= data['ranges'][-1]])
         log(f'background (noise and clutter residue): M {M:.1f} independent pairs per block; at '
             + ', '.join(f'{100 * data["ranges"][i]:.0f} cm power {10 * np.log10(Ng[i]):.1f} dB, '
                         f'correlation {cg[i].real:+.2f}{cg[i].imag:+.2f}i' for i in g))
@@ -504,7 +664,8 @@ def main():
     assert not (args.slab_thickness and args.source), 'a slab or a source, not both'
     if args.slab_thickness:
         rd.lift()
-    spaces = d2.levels(dom, args.h, args.ht, T, dev, dtype, args.ladder, args.multiple)
+    spaces = d2.levels(dom, args.h, args.ht, T, dev, dtype, args.ladder, args.multiple,
+                       periodic=args.supercycle)
     e_wave = torch.tensor(np.isin(info['frame'], args.e_frames), device=dev)[~rd.held]
 
     def wraps(sp, c):
@@ -519,6 +680,11 @@ def main():
                                for sp in spaces))
     report = dict(args=vars(args), frames=frames, t0=float(t0), T=T, peaks=peaks.tolist(),
                   readings=int(rd.x.shape[0]), runs={})
+    if sc is not None:
+        report['supercycle'] = dict(Tc=sc['Tc'], anchors=[a.tolist() for a in sc['anchors']],
+                                    events=sc['events'], kf_t=sc['kf_t'].tolist(),
+                                    kf_nodes=sc['kf_nodes'].tolist(), cover=sc['cover'].tolist(),
+                                    valves=sc['valves'], phase=[times[k] for k in frames])
     for lam in args.lam:
         for mu in args.mu:
             name = f'lam {lam:g}, mu {mu:g}'
@@ -576,7 +742,8 @@ def main():
                                         out_of_plane=oop if args.slab_thickness else None,
                                         cg=[sum(h['cg'] for h in L['history'][1:]) for L in lv])
             torch.save(dict(c=c.cpu(), lo=[float(v) for v in sp.lo], cells=list(sp.shape[:-1]),
-                            h=list(sp.hs), nt=int(sp.nt), T=float(sp.T), axes=sp.axes),
+                            h=list(sp.hs), nt=int(sp.nt), T=float(sp.T), axes=sp.axes,
+                            periodic=sp.periodic),
                        os.path.join(args.out, name.replace(', ', '_').replace(' ', '-') + '.pt'))
             with open(os.path.join(args.out, 'report.json'), 'w') as fh:
                 json.dump(report, fh, indent=1)

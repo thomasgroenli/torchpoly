@@ -81,18 +81,21 @@ class Box(ns.Splines):
     [0, T] (nt cells, nt + 3 coefficients), as navier_stokes.Splines. axes
     names the spatial derivatives ('xz': operators 'x', 'z', 'xx', ...). h:
     the cell size, one for all axes or one per axis (hs); h itself is then the
-    first axis's (the in-plane size of a slab, Slab)."""
+    first axis's (the in-plane size of a slab, Slab). periodic: time is
+    periodic with period T (nt cells, nt coefficients; torchpoly's knot
+    vectors wrap at their seam), as for one cardiac cycle."""
 
-    def __init__(self, lo, cells, h, nt, T, dev, dtype, axes='xz'):
-        self.axes, self.D = axes, len(axes)
+    def __init__(self, lo, cells, h, nt, T, dev, dtype, axes='xz', periodic=False):
+        self.axes, self.D, self.periodic = axes, len(axes), periodic
         self.n, self.nt, self.T, self.dev, self.dtype = None, nt, T, dev, dtype
         hs = tuple(float(v) for v in h) if np.ndim(h) else (float(h),) * self.D
         self.basis, self.lo, self.hs, self.h, self.ht = 'cubic', tuple(lo), hs, hs[0], T / nt
-        kt = knot_vectors(1, nt, 1.0, T)[1]
+        kt = (torchpoly.KnotVector(np.linspace(0, T, nt + 1)) if periodic
+              else knot_vectors(1, nt, 1.0, T)[1])
         self.knots = tuple(torchpoly.KnotVector(lo_ + h_ * np.arange(k + 4))
                            for lo_, h_, k in zip(lo, hs, cells)) + (kt,)
         self.shape = tuple(cells) + (nt,)
-        self.extents = tuple(k + 3 for k in cells) + (nt + 3,)
+        self.extents = tuple(k + 3 for k in cells) + (nt if periodic else nt + 3,)
         self.deg = (3,) * self.D
         self._ops = {}
         self.ops = {o: self.op(o, self.deg) for o in 'v' + axes + 't'}
@@ -181,12 +184,13 @@ class Box(ns.Splines):
         return g
 
 
-def levels(domain, h, ht, T, dev, dtype, ladder=((2, 2),), multiple=None):
+def levels(domain, h, ht, T, dev, dtype, ladder=((2, 2),), multiple=None, periodic=False):
     """Splines coarse to fine on the domain's bounding box: the finest with
     cells of about h and ht, then one coarser level per (space factor, time
     factor) of ladder, coarsest first, with that many times larger cells (the
     knots nest). The finest counts are rounded up to multiples of multiple
-    (space, time; default the ladder's largest factors)."""
+    (space, time; default the ladder's largest factors). periodic: in time
+    (Box)."""
     slab = isinstance(domain, Slab)
     lo, hi = (domain.plane if slab else domain).bounds()
     qs, qt = multiple or (max([1] + [s for s, _ in ladder]), max([1] + [t for _, t in ladder]))
@@ -194,13 +198,16 @@ def levels(domain, h, ht, T, dev, dtype, ladder=((2, 2),), multiple=None):
         assert qs % s == 0 and qt % t == 0, f'factor {(s, t)} does not divide {(qs, qt)}'
     cells = [qs * math.ceil((b - a) / (qs * h)) for a, b in zip(lo, hi)]
     nt = qt * math.ceil(T / (qt * ht))
+    assert not periodic or nt // max([1] + [t for _, t in ladder]) >= 4, \
+        'a periodic level needs 4 time cells at least (the cubic support)'
     h = max((b - a) / k for a, b, k in zip(lo, hi, cells))
     if slab:        # the slab's thickness and cells stay; only (x, z) coarsen
         H, ny = domain.thickness, domain.ny
         return [Box((lo[0], -H / 2, lo[1]), (cells[0] // s, ny, cells[1] // s),
-                    (h * s, H / ny, h * s), nt // t, T, dev, dtype, axes='xyz')
+                    (h * s, H / ny, h * s), nt // t, T, dev, dtype, axes='xyz',
+                    periodic=periodic)
                 for s, t in list(ladder) + [(1, 1)]]
-    return [Box(lo, [k // s for k in cells], h * s, nt // t, T, dev, dtype)
+    return [Box(lo, [k // s for k in cells], h * s, nt // t, T, dev, dtype, periodic=periodic)
             for s, t in list(ladder) + [(1, 1)]]
 
 
@@ -940,7 +947,7 @@ class Schwarz:
         # The coarse splines and the prolongation on the spatial axes.
         assert all(k % self.coarse == 0 for k in sp.shape[:D]), (sp.shape, self.coarse)
         crs = Box(sp.lo, [k // self.coarse for k in sp.shape[:D]], sp.h * self.coarse, sp.nt,
-                  sp.T, dev, sp.dtype, sp.axes)
+                  sp.T, dev, sp.dtype, sp.axes, periodic=getattr(sp, 'periodic', False))
         R = [Rd.to(dev) for Rd in sp.prolongation(crs)[:D]]
         for Rd in R:
             Rd[Rd.abs() < 1e-12] = 0
