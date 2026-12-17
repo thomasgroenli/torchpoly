@@ -4,11 +4,15 @@
 // by NVRTC on first use; jit.cpp). Launch defaults, overridable with
 // torch.ops.torchpoly._set_option:
 //   channels per pass   all up to 4 channels; 8 up to 2 dims or 8 channels; else
-//                       16 (the last pass takes the rest)
-//   samples per thread  forward: 2 below 3 dims, else 1; adjoint: 2 (adjacent
-//                       samples) with the grouped scatter above 64 samples per
-//                       primal cell and more than 4 channels or at most 16 dims,
-//                       else 1
+//                       16 (the last pass takes the rest). The forward on a
+//                       primal larger than L2 widens to one pass of the
+//                       smallest of 16, 32, 64 that holds every channel
+//                       (passes of 64 beyond); in float64 to at most 32, and
+//                       only up to 2 dims (the wide pass, below)
+//   samples per thread  forward: 2 below 3 dims, else 1, and 1 with the wide
+//                       pass; adjoint: 2 (adjacent samples) with the grouped
+//                       scatter above 64 samples per primal cell and more than
+//                       4 channels or at most 16 dims, else 1
 //   register cap        the adjoint with 2 samples per thread and 3+ active
 //                       dims: 8 blocks per SM
 //   threads per block   forward: 96 in 1D, else 64; adjoint: 96
@@ -31,6 +35,18 @@
 //                       fits (at most 3 with per-lane atomics), the blocks
 //                       taking chunks from a queue (option residency forces a
 //                       number of blocks per SM in either direction)
+//
+// The wide pass. A block walks its samples once per channel pass, and each
+// pass reads a slice of every primal row it touches. While the primal fits
+// L2, the next pass finds those rows there. Once it does not, the samples in
+// flight touch more rows than L2 holds, the rows are evicted before the
+// block's next pass, and every pass fetches them from DRAM again, in pieces
+// of 32 bytes. Measured on 10^6 samples (RTX A6000 and 3090), one pass is
+// 1.0-4.6x faster than the default passes over 1D-3D problems with 16-128
+// channels on primals larger than L2, with one sample per thread. With two,
+// the wide pass was up to 1.8x slower than the default on densely sampled
+// grids (the accumulators' registers cost occupancy). Not widened: float64 in
+// 3+ dims, which was 0.87-0.95x at 32 channels.
 
 // The c10 headers, not ATen/cuda/CUDAContext.h, which includes the cuBLAS,
 // cuSPARSE and cuSOLVER headers (torch's Windows wheels ship none).
@@ -60,6 +76,7 @@ constexpr int64_t kResidentBlocks = 1024;
 constexpr int kMaxBlock = 256;
 constexpr int kCache0Max = 16;          // most dim-0 factors cached per thread
 constexpr size_t kStageMaxBytes = 48 << 10;
+constexpr int kWideChannels = 64;       // the wide pass's most channels (float32)
 
 struct Config {
   int ch = 4, tk = 1, block = 64, min_blocks = 0;
@@ -73,20 +90,43 @@ struct Config {
 constexpr double kGroupedMaxChangeRate = 0.79;
 constexpr int64_t kGroupedMaxChannels = 256;
 
+// The forward's wide pass (header comment): the channels of one pass for a
+// primal of more than `l2` bytes, or 0 to keep the default passes of `ch`.
 template <typename T>
-Config configure(const Problem<T>& P, bool adjoint, const Prepared* prep) {
+int wide_pass(const Problem<T>& P, int ch, int64_t l2) {
+  const int most = sizeof(T) == 4 ? kWideChannels : (P.ndim <= 2 ? kWideChannels / 2 : 0);
+  if (P.channels <= ch || ch >= most) return 0;
+  double cells = 1;
+  for (int d = 0; d < P.ndim; ++d) cells *= P.dim[d].extent;
+  if (cells * static_cast<double>(P.channels) * sizeof(T) <= static_cast<double>(l2)) return 0;
+  int w = 16;
+  while (w < P.channels && w < most) w *= 2;
+  return w;
+}
+
+template <typename T>
+Config configure(const Problem<T>& P, bool adjoint, const Prepared* prep, int64_t l2) {
   const Options& o = options();
   Config c;
   const int64_t ch = o.channels.load();
+  bool wide = false;
   if (ch != 0) {
-    TORCH_CHECK(ch == 4 || ch == 8 || ch == 16, kName, ": option channels must be 4, 8 or 16");
+    TORCH_CHECK(ch == 4 || ch == 8 || ch == 16 || ch == 32 || ch == 64, kName,
+                ": option channels must be 4, 8, 16, 32 or 64, got ", ch);
     c.ch = static_cast<int>(ch);
-  } else if (P.channels <= 4) {
-    c.ch = P.channels;
-  } else if (P.ndim <= 2 || P.channels <= 8) {
-    c.ch = 8;
   } else {
-    c.ch = 16;
+    if (P.channels <= 4) {
+      c.ch = P.channels;
+    } else if (P.ndim <= 2 || P.channels <= 8) {
+      c.ch = 8;
+    } else {
+      c.ch = 16;
+    }
+    const int w = adjoint ? 0 : wide_pass(P, c.ch, l2);
+    if (w != 0) {
+      c.ch = w;
+      wide = true;
+    }
   }
 
   const int64_t tile = o.tile.load();
@@ -112,7 +152,7 @@ Config configure(const Problem<T>& P, bool adjoint, const Prepared* prep) {
     const bool wide = P.channels > 4 || P.ndim <= 16;
     c.tk = at != 0 ? static_cast<int>(at) : (c.grouped && dense && wide ? 2 : 1);
   } else {
-    c.tk = tile != 0 ? static_cast<int>(tile) : (P.ndim < 3 ? 2 : 1);
+    c.tk = tile != 0 ? static_cast<int>(tile) : (P.ndim < 3 && !wide ? 2 : 1);
   }
 
   const int64_t block = adjoint ? o.block_adjoint.load() : o.block_forward.load();
@@ -298,12 +338,12 @@ int64_t adjoint_residency(const Problem<T>& P, const Prepared& prep, const Confi
 template <typename T>
 void launch(const Problem<T>& in, bool adjoint, const Prepared* prep) {
   Problem<T> P = in;
-  Config c = configure(P, adjoint, prep);
   const int device = c10::cuda::current_device();
-  const int64_t forced = options().residency.load();
   int sm_count = 0, l2_bytes = 0;
   C10_CUDA_CHECK(cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device));
   C10_CUDA_CHECK(cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, device));
+  Config c = configure(P, adjoint, prep, l2_bytes);
+  const int64_t forced = options().residency.load();
   const int64_t sms = sm_count;
   const int64_t per_sm =
       forced >= 0 ? forced

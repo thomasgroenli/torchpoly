@@ -202,6 +202,15 @@ dimensions whose slot changed, and dimension 0's factors are cached per
 sample. Channels are processed in passes of up to 16 held in registers. The
 forward writes back through a shared-memory tile from 16 channels.
 
+**Wide pass.** Each pass reads a slice of every primal row its samples
+touch. Once the primal is larger than the L2 cache, the rows no longer stay
+there between passes, so every pass fetches them from memory again. The
+forward on such a primal therefore takes its channels in one pass, the
+smallest of 16, 32 or 64 that holds them (passes of 64 beyond), with one
+sample per thread. In float64 it widens to at most 32, and only up to 2
+dimensions. On 10⁶ samples with 16 to 128 channels this was 1.0 to 4.6×
+faster than the default passes (RTX A6000 and 3090).
+
 The adjoint scatters with atomics. Each warp first classifies its samples by
 cell: all in one cell or in two (one atomic per cell and channel, four
 channels per shuffle tree), runs of equal cells in consecutive lanes (one

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import dataclasses
 import itertools
+import math
 import unittest
 
 import numpy as np
@@ -139,7 +140,7 @@ class Randomized(unittest.TestCase):
         if not cuda:
             self.skipTest('no CUDA device')
         dev = cuda[0]
-        values = dict(channels=(4, 8, 16), tile=(1, 2), adj_tile=(1, 2), dim0_cache=(0, 1),
+        values = dict(channels=(4, 8, 16, 32, 64), tile=(1, 2), adj_tile=(1, 2), dim0_cache=(0, 1),
                       stage=(0, 1), vec=(0,), scatter=(1, 2), min_blocks=(4, 8),
                       residency=(0, 1, 3),
                       block_forward=(32, 128, 256), block_adjoint=(32, 128, 256))
@@ -157,6 +158,48 @@ class Randomized(unittest.TestCase):
                 for kw in settings:
                     with options(**kw):
                         oracle.check(self, f'{dtype} ndim {ndim} ch {channels} {kw}')
+
+    def test_wide_pass(self):
+        """The forward's wide pass: passes of 32 and 64 channels, forced
+        with one and two samples per thread, forward and adjoint against the
+        oracle (more than 64 channels: a full pass and a partial one); then
+        the forward by default on primals larger than the device's L2 cache,
+        which triggers it (float64 in 3 dims keeps the default passes)."""
+        cuda = [d for d in devices() if d != 'cpu']
+        if not cuda:
+            self.skipTest('no CUDA device')
+        dev = cuda[0]
+        for dtype in DTYPES:
+            for ndim, channels, span in ((1, 70, 3.0), (2, 40, 6.0), (3, 64, 3.0)):
+                oracle = Oracle(*random_problem(self.rng, ndim, 500, channels, dtype=dtype,
+                                                device=dev, span=span))
+                for ch, tile in itertools.product((32, 64), (1, 2)):
+                    with options(channels=ch, tile=tile):
+                        oracle.check(self, f'{dtype} ndim {ndim} ch {channels} channels {ch} '
+                                           f'tile {tile}')
+        l2 = torch.cuda.get_device_properties(dev).L2_cache_size
+        for dtype, ndim, channels in ((torch.float32, 1, 70), (torch.float32, 2, 24),
+                                      (torch.float32, 3, 20), (torch.float64, 2, 12),
+                                      (torch.float64, 3, 24)):
+            size = torch.empty((), dtype=dtype).element_size()
+            extent = math.ceil((2 * l2 / (channels * size)) ** (1 / ndim))
+            bases, iv, fr, p, d, _ = random_problem(
+                self.rng, ndim, 2000, channels, dtype=dtype, device=dev, tables=False,
+                strides=False, span=float(extent), extents=[extent] * ndim)
+            msg = f'{dtype} ndim {ndim} ch {channels} extent {extent}'
+            self.assertGreater(p.numel() * size, l2, msg)
+            want = ref.forward(bases, iv, fr, p)
+            scale = ref.forward(bases, iv, fr, p, absolute=True)
+            self.assertLess(err(torchpoly.forward(bases, iv, fr, p), want, scale), tol(dtype),
+                            msg)
+            out = torch.full_like(d, float('nan'))
+            torchpoly.forward_(bases, iv, fr, p, out, accumulate=False)
+            self.assertLess(err(out, want, scale), tol(dtype), f'forward_ {msg}')
+            out = d.clone()
+            torchpoly.forward_(bases, iv, fr, p, out)
+            before = d.double().cpu().numpy()
+            self.assertLess(err(out, before + want, np.abs(before) + scale), tol(dtype),
+                            f'forward_ accumulate {msg}')
 
     def test_grouped_scatter_classes(self):
         """Sorted samples at densities that give warps of one cell, two

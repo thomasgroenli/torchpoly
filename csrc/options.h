@@ -12,7 +12,7 @@ namespace torchpoly {
 struct Options {
   std::atomic<int64_t> block_forward{0};  // CUDA threads per block, forward
   std::atomic<int64_t> block_adjoint{0};  // CUDA threads per block, adjoint (multiple of 32)
-  std::atomic<int64_t> channels{0};       // channels per pass: 4, 8 or 16
+  std::atomic<int64_t> channels{0};       // channels per pass: 4, 8, 16, 32 or 64
   std::atomic<int64_t> tile{0};           // forward samples per thread: 1 or 2
   std::atomic<int64_t> adj_tile{0};       // CUDA adjoint samples per thread: 1 or 2
   std::atomic<int64_t> dim0_cache{-1};    // -1 default, 0 off, 1 on
