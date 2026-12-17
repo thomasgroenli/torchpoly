@@ -141,6 +141,10 @@ if not cpu_only and torch.version.cuda is not None and root is None:
              'TORCHPOLY_CPU_ONLY=1 builds the CPU kernels alone.')
 
 sources = ['csrc/ops.cpp', 'csrc/autograd.cpp', 'csrc/cpu.cpp', 'csrc/order.cpp']
+# The headers, kernels.cuh (embedded for NVRTC) included: build_ext rebuilds
+# only when a source or one of these is newer than the module.
+depends = sorted(glob.glob(os.path.join(HERE, 'csrc', '**', '*.h'), recursive=True)
+                 + glob.glob(os.path.join(HERE, 'csrc', '**', '*.cuh'), recursive=True))
 include_dirs = []
 library_dirs = []
 libraries = []
@@ -173,7 +177,7 @@ print(f'torchpoly: building {"CPU + CUDA (NVRTC)" if root else "CPU-only"} kerne
 setup(
     ext_modules=[cpp_extension.CppExtension(
         'torchpoly._C', sources, include_dirs=include_dirs, library_dirs=library_dirs,
-        libraries=libraries, define_macros=define_macros,
+        libraries=libraries, define_macros=define_macros, depends=depends,
         extra_compile_args=extra_compile_args, extra_link_args=extra_link_args)],
     cmdclass={'build_ext': cpp_extension.BuildExtension},
 )
